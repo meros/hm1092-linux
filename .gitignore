@@ -1,0 +1,22 @@
+# Kernel build artefacts
+*.o
+*.ko
+*.ko.xz
+*.mod
+*.mod.c
+*.mod.o
+*.symvers
+*.order
+.*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
+
+# Nix
+result
+result-*
+
+# Captures
+*.raw
+*.png
+!docs/*.png

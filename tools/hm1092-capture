@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Capture a frame from a Himax HM1092 IR sensor behind an Intel IPU6/IPU7.
+
+Configures the media graph, optionally turns the IR illuminator on for the
+duration of the capture, grabs frames from the ISYS capture node and writes a
+grayscale PNG. Only the Python standard library is used; media-ctl and v4l2-ctl
+must be on PATH.
+
+  hm1092-capture -o face.png            # illuminator on, autoscaled
+  hm1092-capture -o dark.png --no-torch # ambient NIR only
+  hm1092-capture --list                 # show what was detected
+
+Root is required: the capture node and the illuminator's i2c bus are both
+privileged.
+"""
+
+import argparse
+import glob
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+SENSOR = "hm1092"
+# TI LM3643 dual flash driver, as fitted next to the sensor on ThinkPad X9.
+# Register 0x00 is a read-only ID; 0x01 is Enable. Torch mode is bits [3:2]=10,
+# the two low bits enable LED1/LED2. Brightness 40 matches IRFlashLedIntensity
+# in Intel's hm1092.inf.
+LM3643_ADDR = 0x63
+LM3643_REG_ENABLE = 0x01
+LM3643_REG_TORCH_LED1 = 0x05
+LM3643_REG_TORCH_LED2 = 0x06
+LM3643_TORCH_ON = 0x0B
+LM3643_STANDBY = 0x00
+DEFAULT_TORCH = 40
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def need(tool):
+    if not any(os.access(os.path.join(p, tool), os.X_OK)
+               for p in os.environ.get("PATH", "").split(":")):
+        sys.exit(f"{tool} not found on PATH")
+
+
+class Graph:
+    """The bits of the media topology this capture needs."""
+
+    def __init__(self, mdev):
+        self.mdev = mdev
+        self.topology = run(["media-ctl", "-d", mdev, "-p"]).stdout
+
+    def sensor_entity(self):
+        m = re.search(r"entity \d+: (%s [\d-]+)" % SENSOR, self.topology)
+        return m.group(1) if m else None
+
+    def sensor_subdev(self):
+        m = re.search(r"entity \d+: %s [\d-]+.*?device node name (\S+)"
+                      % SENSOR, self.topology, re.S)
+        return m.group(1) if m else None
+
+    def csi_entity(self):
+        """The CSI-2 receiver the sensor's source pad is wired to."""
+        block = re.search(r'entity \d+: %s [\d-]+.*?-> "([^"]+)":' % SENSOR,
+                          self.topology, re.S)
+        return block.group(1) if block else None
+
+    def capture_entity_and_node(self, csi):
+        """First capture entity reachable from the CSI receiver's source pads."""
+        block = re.search(r"entity \d+: %s \(.*?(?=\n- entity|\Z)"
+                          % re.escape(csi), self.topology, re.S)
+        if not block:
+            return None, None
+        m = re.search(r'-> "([^"]*Capture \d+)":', block.group(0))
+        if not m:
+            return None, None
+        cap = m.group(1)
+        node = re.search(r"entity \d+: %s \(.*?device node name (\S+)"
+                         % re.escape(cap), self.topology, re.S)
+        return cap, (node.group(1) if node else None)
+
+
+def configure(mdev, g, sensor_ent, csi, cap, width, height, code):
+    run(["media-ctl", "-d", mdev, "-l",
+         '"%s":1 -> "%s":0 [1]' % (csi, cap)])
+    for target in ('"%s":0' % sensor_ent, '"%s":0' % csi, '"%s":1' % csi):
+        run(["media-ctl", "-d", mdev, "-V",
+             "%s [fmt:%s/%dx%d]" % (target, code, width, height)])
+
+
+def torch(bus, on, brightness=DEFAULT_TORCH):
+    """Drive the LM3643 IR emitter. Returns False if the bus is unusable."""
+    def wr(reg, val):
+        return run(["i2cset", "-y", str(bus), hex(LM3643_ADDR),
+                    hex(reg), hex(val)]).returncode == 0
+    if on:
+        wr(LM3643_REG_TORCH_LED1, brightness)
+        wr(LM3643_REG_TORCH_LED2, brightness)
+        return wr(LM3643_REG_ENABLE, LM3643_TORCH_ON)
+    return wr(LM3643_REG_ENABLE, LM3643_STANDBY)
+
+
+def sensor_i2c_bus(sensor_ent):
+    # Entity names look like "hm1092 2-0024": adapter 2, address 0x24.
+    m = re.search(r"\s(\d+)-[0-9a-f]{4}$", sensor_ent)
+    return int(m.group(1)) if m else None
+
+
+def fmt_geometry(node):
+    out = run(["v4l2-ctl", "-d", node, "--get-fmt-video"]).stdout
+    bpl = int(re.search(r"Bytes per Line\s*:\s*(\d+)", out).group(1))
+    size = int(re.search(r"Size Image\s*:\s*(\d+)", out).group(1))
+    return bpl, size
+
+
+def write_png(path, w, h, gray):
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        raw += gray[y * w:(y + 1) * w]
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+    png += chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+def decode(raw_path, w, h, stride, frame_size, rotate, autoscale):
+    buf = open(raw_path, "rb").read()
+    if len(buf) < frame_size:
+        sys.exit("capture produced no complete frame")
+    n = len(buf) // frame_size
+    # The last frame: exposure and gain have settled by then.
+    f = buf[(n - 1) * frame_size: n * frame_size]
+
+    vals = []
+    for y in range(h):
+        row = f[y * stride: y * stride + w * 2]
+        vals.extend(row[2 * x] | (row[2 * x + 1] << 8) for x in range(w))
+
+    if rotate:
+        vals.reverse()
+
+    lo, hi = min(vals), max(vals)
+    if autoscale:
+        # Clip the top 0.1%: a few specular highlights (eyes, jewellery)
+        # otherwise flatten everything else.
+        hi = sorted(vals)[int(len(vals) * 0.999)]
+        span = max(1, hi - lo)
+        gray = bytes(max(0, min(255, (v - lo) * 255 // span)) for v in vals)
+    else:
+        gray = bytes(min(255, v >> 2) for v in vals)
+    return gray, n, lo, hi
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-o", "--output", default="hm1092.png")
+    ap.add_argument("-d", "--device", default=None,
+                    help="media device (default: autodetect)")
+    ap.add_argument("-W", "--width", type=int, default=1296)
+    ap.add_argument("-H", "--height", type=int, default=736)
+    ap.add_argument("-n", "--frames", type=int, default=15,
+                    help="frames to capture; the last one is saved")
+    ap.add_argument("--exposure", type=int, default=None)
+    ap.add_argument("--gain", type=int, default=None, help="analogue gain")
+    ap.add_argument("--torch-brightness", type=int, default=DEFAULT_TORCH,
+                    help="LM3643 torch level, 0-127 (default: %d)" % DEFAULT_TORCH)
+    ap.add_argument("--no-torch", action="store_true",
+                    help="leave the IR illuminator off")
+    ap.add_argument("--no-rotate", action="store_true",
+                    help="do not apply the 180 degree flip")
+    ap.add_argument("--raw", action="store_true",
+                    help="no autoscaling; straight 10->8 bit truncation")
+    ap.add_argument("--keep-raw", metavar="PATH",
+                    help="also write the undecoded capture here")
+    ap.add_argument("--list", action="store_true",
+                    help="report the detected topology and exit")
+    args = ap.parse_args()
+
+    for t in ("media-ctl", "v4l2-ctl"):
+        need(t)
+
+    devices = [args.device] if args.device else sorted(glob.glob("/dev/media*"))
+    for mdev in devices:
+        g = Graph(mdev)
+        sensor_ent = g.sensor_entity()
+        if sensor_ent:
+            break
+    else:
+        sys.exit("no %s entity in any media graph - is the driver loaded and "
+                 "does ipu-bridge know the sensor?" % SENSOR)
+
+    csi = g.csi_entity()
+    cap, node = g.capture_entity_and_node(csi)
+    subdev = g.sensor_subdev()
+    bus = sensor_i2c_bus(sensor_ent)
+
+    if args.list:
+        print(f"media device : {mdev}")
+        print(f"sensor       : {sensor_ent}  ({subdev})")
+        print(f"receiver     : {csi}")
+        print(f"capture      : {cap}  ({node})")
+        print(f"i2c bus      : {bus}")
+        return
+
+    if not node:
+        sys.exit("could not find a capture node downstream of %s" % csi)
+    if os.geteuid() != 0:
+        sys.exit("root required to configure the pipeline and capture")
+
+    configure(mdev, g, sensor_ent, csi, cap, args.width, args.height,
+              "SGRBG10_1X10")
+
+    ctrls = []
+    if args.exposure is not None:
+        ctrls.append("exposure=%d" % args.exposure)
+    if args.gain is not None:
+        ctrls.append("analogue_gain=%d" % args.gain)
+    if ctrls and subdev:
+        run(["v4l2-ctl", "-d", subdev, "--set-ctrl", ",".join(ctrls)])
+
+    run(["v4l2-ctl", "-d", node,
+         "--set-fmt-video=width=%d,height=%d,pixelformat=BA10"
+         % (args.width, args.height)])
+    stride, frame_size = fmt_geometry(node)
+
+    lit = False
+    if not args.no_torch:
+        if bus is None:
+            print("warning: could not derive the i2c bus; illuminator left off",
+                  file=sys.stderr)
+        elif not os.path.exists("/dev/i2c-%d" % bus):
+            print("warning: /dev/i2c-%d missing (modprobe i2c-dev); "
+                  "illuminator left off" % bus, file=sys.stderr)
+        else:
+            need("i2cset")
+            lit = torch(bus, True, args.torch_brightness)
+            if not lit:
+                print("warning: could not enable the illuminator",
+                      file=sys.stderr)
+
+    tmp = args.keep_raw or tempfile.mktemp(suffix=".raw")
+    try:
+        run(["v4l2-ctl", "-d", node, "--stream-mmap=4",
+             "--stream-count=%d" % args.frames,
+             "--stream-to=%s" % tmp, "--stream-poll"], timeout=60)
+    finally:
+        if lit:
+            torch(bus, False)
+
+    gray, n, lo, hi = decode(tmp, args.width, args.height, stride, frame_size,
+                             not args.no_rotate, not args.raw)
+    write_png(args.output, args.width, args.height, gray)
+    if not args.keep_raw and os.path.exists(tmp):
+        os.unlink(tmp)
+
+    print("captured %d frames, 10-bit levels %d..%d%s -> %s"
+          % (n, lo, hi, "" if lit else " (illuminator off)", args.output))
+
+
+if __name__ == "__main__":
+    main()
