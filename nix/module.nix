@@ -122,11 +122,13 @@ in
         Type = "simple";
         Restart = "on-failure";
         RestartSec = 3;
-        # Raw i2c for the illuminator and the ISYS capture node.
-        DeviceAllow = [
-          "/dev/i2c-2 rw"
-          "char-video4linux rw"
-        ];
+        # No DeviceAllow here on purpose. Listing anything turns on device
+        # whitelisting for the unit, and this needs three different classes:
+        # /dev/i2c-* for the illuminator, char-video4linux (major 81) for the
+        # capture and loopback nodes, and /dev/media* — which is a *separate*
+        # dynamic major (243 here), not part of char-video4linux. A list that
+        # looks complete silently blocks media-ctl, and the service then loops
+        # forever failing to resolve the graph.
         ExecStart =
           let
             relay = pkgs.callPackage ./relay.nix { };
