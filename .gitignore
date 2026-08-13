@@ -1,22 +1,23 @@
+
+# Captures
+.*.cmd
+!docs/*.png
 # Kernel build artefacts
-*.o
 *.ko
 *.ko.xz
 *.mod
 *.mod.c
 *.mod.o
-*.symvers
-*.order
-.*.cmd
-.tmp_versions/
 modules.order
 Module.symvers
-
 # Nix
+*.o
+*.order
+*.png
+*.pyc
+__pycache__/
+*.raw
 result
 result-*
-
-# Captures
-*.raw
-*.png
-!docs/*.png
+*.symvers
+.tmp_versions/

@@ -1,8 +1,18 @@
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.hardware.hm1092;
-  inherit (lib) mkEnableOption mkIf mkOption types;
+  inherit (lib)
+    mkEnableOption
+    mkIf
+    mkOption
+    types
+    ;
 in
 {
   options.hardware.hm1092 = {
@@ -80,6 +90,53 @@ in
           LM3643 torch brightness. 40 is what Intel's Windows driver uses
           (IRFlashLedIntensity in hm1092.inf). Higher wears the emitter and
           buys little; it runs continuous rather than strobed for now.
+
+          This is a compatibility value, not a measured safety limit. The
+          emitter is near-infrared, so it is invisible and triggers no blink
+          reflex. Do not raise it without a meter.
+        '';
+      };
+
+      width = mkOption {
+        type = types.ints.positive;
+        default = 1296;
+        description = "Sensor width to configure and publish.";
+      };
+
+      height = mkOption {
+        type = types.ints.positive;
+        default = 736;
+        description = "Sensor height to configure and publish.";
+      };
+
+      maxIlluminationMs = mkOption {
+        type = types.ints.positive;
+        default = 8000;
+        description = ''
+          Hard cap on a single continuous emitter burst. The relay drops the
+          source and darkens the LED when a burst reaches this, regardless of
+          whether a consumer is still attached. A face-unlock attempt that
+          needs more than eight seconds of illumination has already failed.
+        '';
+      };
+
+      dutyWindowSeconds = mkOption {
+        type = types.ints.positive;
+        default = 60;
+        description = ''
+          Rolling window for the emitter duty limit, measured on
+          CLOCK_BOOTTIME so a suspend cannot hide time from it.
+        '';
+      };
+
+      dutyFraction = mkOption {
+        type = types.numbers.between 0.0 1.0;
+        default = 0.5;
+        description = ''
+          Fraction of dutyWindowSeconds the emitter may be lit. Reaching it
+          forces a cooldown during which the relay publishes black rather than
+          relighting. Bounds exposure when something upstream attaches a
+          consumer in a loop.
         '';
       };
     };
@@ -97,15 +154,14 @@ in
   };
 
   config = mkIf cfg.enable {
-    boot.extraModulePackages =
-      [ (config.boot.kernelPackages.callPackage ../package.nix { }) ]
-      ++ lib.optional cfg.patchIpuBridge
-        (config.boot.kernelPackages.callPackage ./ipu-bridge.nix { });
+    boot.extraModulePackages = [
+      (config.boot.kernelPackages.callPackage ../package.nix { })
+    ]
+    ++ lib.optional cfg.patchIpuBridge (config.boot.kernelPackages.callPackage ./ipu-bridge.nix { });
 
     boot.kernelModules = [ "hm1092" ] ++ lib.optional cfg.illuminator "i2c-dev";
 
-    environment.systemPackages =
-      lib.optional cfg.captureTool (pkgs.callPackage ./capture.nix { });
+    environment.systemPackages = lib.optional cfg.captureTool (pkgs.callPackage ./capture.nix { });
 
     # The sink is group-owned rather than world-readable; see the `group`
     # option. udev sets it on every re-creation of the node.
@@ -118,51 +174,109 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "modprobe@v4l2loopback.service" ];
 
-      serviceConfig = {
-        Type = "simple";
-        Restart = "on-failure";
-        RestartSec = 3;
-        # No DeviceAllow here on purpose. Listing anything turns on device
-        # whitelisting for the unit, and this needs three different classes:
-        # /dev/i2c-* for the illuminator, char-video4linux (major 81) for the
-        # capture and loopback nodes, and /dev/media* — which is a *separate*
-        # dynamic major (243 here), not part of char-video4linux. A list that
-        # looks complete silently blocks media-ctl, and the service then loops
-        # forever failing to resolve the graph.
-        ExecStart =
-          let
-            relay = pkgs.callPackage ./relay.nix { };
-            capture = pkgs.callPackage ./capture.nix { };
-          in
-          pkgs.writeShellScript "hm1092-relay-start" ''
+      # Restarting must never be rate-limited into giving up. If this unit
+      # stays down the sink node has no producer, and a node with no producer
+      # is a node something else can claim; see the trust model in the relay.
+      startLimitIntervalSec = 0;
+
+      serviceConfig =
+        let
+          relay = pkgs.callPackage ./relay.nix { };
+          capture = pkgs.callPackage ./capture.nix { };
+          torchOff = pkgs.writeShellScript "hm1092-torch-off" ''
+            # Best effort by design: this runs before the pipeline is known to
+            # exist and after it may have gone away. Try every i2c bus that
+            # answers rather than guessing, because the bus number moves with
+            # probe order.
+            for dev in /dev/i2c-*; do
+              [ -e "$dev" ] || continue
+              ${relay}/bin/hm1092-torch --bus "''${dev##*/i2c-}" off >/dev/null 2>&1 || true
+            done
+            exit 0
+          '';
+        in
+        {
+          # notify, so anything ordered after this unit starts only once the
+          # sink is actually claimed and primed. With Type=simple the window
+          # between fork and the first sink.write() is a window in which the
+          # node has no producer.
+          Type = "notify";
+          NotifyAccess = "main";
+
+          Restart = "always";
+          RestartSec = 3;
+
+          # The relay's select loop wakes at least every 200 ms, so a clean
+          # stop takes well under a second. Two seconds is generous; going
+          # higher only delays the SIGKILL that leaves the emitter lit.
+          TimeoutStopSec = 2;
+
+          # Force standby before starting and after stopping. The start-side
+          # call is the one that earns its keep: if the previous instance was
+          # SIGKILLed its `finally` never ran, and the torch is still on.
+          ExecStartPre = [ torchOff ];
+          ExecStopPost = [ torchOff ];
+
+          # No DeviceAllow here on purpose. Listing anything turns on device
+          # whitelisting for the unit, and this needs three different classes:
+          # /dev/i2c-* for the illuminator, char-video4linux (major 81) for the
+          # capture and loopback nodes, and /dev/media* — which is a *separate*
+          # dynamic major (243 here), not part of char-video4linux. A list that
+          # looks complete silently blocks media-ctl, and the service then loops
+          # forever failing to resolve the graph.
+          ExecStart = pkgs.writeShellScript "hm1092-relay-start" ''
             set -euo pipefail
 
             # hm1092-capture --configure-only walks the media graph, enables
             # the sensor -> CSI-2 -> capture links, sets the formats and prints
-            # the capture node. Resolved at start rather than hardcoded: node
-            # numbers shift whenever another V4L2 device registers first
-            # (plugging in a USB webcam moved this from video8 to video10).
-            src=""
+            # the node, geometry and i2c bus as KEY=VALUE. Resolved at start
+            # rather than hardcoded: node numbers shift whenever another V4L2
+            # device registers first (plugging in a USB webcam moved this from
+            # video8 to video10), and the i2c bus moves with probe order.
+            conf=""
             for _ in $(seq 1 60); do
-              if src=$(${capture}/bin/hm1092-capture --configure-only 2>/dev/null); then
-                [ -n "$src" ] && break
+              if conf=$(${capture}/bin/hm1092-capture --configure-only \
+                          -W ${toString cfg.relay.width} \
+                          -H ${toString cfg.relay.height} 2>/dev/null); then
+                [ -n "$conf" ] && break
               fi
-              src=""
+              conf=""
               sleep 1
             done
 
-            if [ -z "$src" ]; then
+            if [ -z "$conf" ]; then
               echo "hm1092-relay: no hm1092 capture node in any media graph" >&2
               exit 1
             fi
-            echo "hm1092-relay: source $src -> sink ${cfg.relay.sink}"
+
+            HM1092_NODE=""; HM1092_I2C_BUS=""
+            eval "$conf"
+
+            if [ -z "$HM1092_NODE" ]; then
+              echo "hm1092-relay: capture node not reported" >&2
+              exit 1
+            fi
+            if [ -z "$HM1092_I2C_BUS" ]; then
+              echo "hm1092-relay: i2c bus not derivable; refusing to start" >&2
+              echo "hm1092-relay: without it the emitter cannot be turned off" >&2
+              exit 1
+            fi
+
+            echo "hm1092-relay: source $HM1092_NODE -> sink ${cfg.relay.sink}" \
+                 "(i2c-$HM1092_I2C_BUS)"
 
             exec ${relay}/bin/hm1092-relay \
-              -i "$src" -o ${cfg.relay.sink} \
+              -i "$HM1092_NODE" -o ${cfg.relay.sink} \
+              -W ${toString cfg.relay.width} \
+              -H ${toString cfg.relay.height} \
+              --i2c-bus "$HM1092_I2C_BUS" \
               --torch ${toString cfg.relay.torch} \
+              --max-illumination-ms ${toString cfg.relay.maxIlluminationMs} \
+              --duty-window-s ${toString cfg.relay.dutyWindowSeconds} \
+              --duty-fraction ${toString cfg.relay.dutyFraction} \
               ${lib.optionalString cfg.relay.rotate180 "--rotate180"}
           '';
-      };
+        };
     };
   };
 }

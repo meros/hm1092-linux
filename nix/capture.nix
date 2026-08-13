@@ -24,9 +24,18 @@ stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     install -Dm755 hm1092-capture $out/bin/hm1092-capture
+    # lm3643.py sits next to the script because the script adds its
+    # own directory to sys.path. Shipping one copy per tool would
+    # reintroduce exactly the drift this module was made to end.
+    install -Dm644 lm3643.py $out/bin/lm3643.py
     patchShebangs $out/bin/hm1092-capture
     wrapProgram $out/bin/hm1092-capture \
-      --prefix PATH : ${lib.makeBinPath [ v4l-utils i2c-tools ]}
+      --prefix PATH : ${
+        lib.makeBinPath [
+          v4l-utils
+          i2c-tools
+        ]
+      }
     runHook postInstall
   '';
 

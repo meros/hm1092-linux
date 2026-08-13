@@ -34,75 +34,62 @@ the time.
 The illuminator runs in continuous torch while a consumer is attached, which is
 harder on the LED than per-frame strobe. Keep attempts short and brightness
 modest; this is the main reason the flash-driver work stays on the roadmap.
+
+Emitter safety and the shape of this loop
+-----------------------------------------
+The main loop never blocks in DQBUF. That sounds like a performance note and
+is actually the eye-safety property: a blocking dequeue against a stalled
+sensor parks this process inside the kernel with the torch lit, where SIGTERM
+is not delivered until a frame arrives that never will. systemd then waits out
+TimeoutStopSec and sends SIGKILL, and SIGKILL does not run the `finally` that
+darkens the LED.
+
+So every wait here is a `select()` with a deadline, signals arrive on a
+self-pipe that is part of that select, and three consecutive timeouts are
+treated as a stall: torch down first, then rebuild the source. See lm3643.py
+for the caps that bound exposure even when this loop is wrong.
 """
 
 import argparse
 import os
 import select
 import signal
+import socket
 import sys
-import time
 
 import numpy as np
-from linuxpy.video.device import BufferType, Device, get_raw_format
+from linuxpy.video.device import BufferType, Device, VideoCapture, get_raw_format
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lm3643 import TORCH_MAX, Illuminator
 
 # v4l2loopback posts this on the producer fd whenever the consumer count
 # changes: V4L2_EVENT_PRIVATE_START (0x08000000) + 0x06E00001.
 V4L2_EVENT_PRI_CLIENT_USAGE = 0x10E00001
 
-# LM3643 registers (docs/IR-EMITTER-BRIEF.md). The map differs from the public
-# datasheet: 0x00 is a read-only ID, 0x01 is Enable.
-LM3643_ENABLE = 0x01
-LM3643_TORCH_LED1 = 0x05
-LM3643_TORCH_LED2 = 0x06
-# Enable bits [1:0] = LED1|LED2, bits [3:2] = mode (10 = torch).
-LM3643_TORCH_BOTH = 0x0B
-LM3643_STANDBY = 0x00
+# How long a single select() waits. Short enough that SIGTERM is acted on
+# promptly and the emitter caps are checked often; long enough not to spin.
+TICK_S = 0.2
+
+# Consecutive empty ticks while streaming before the source is declared stalled.
+# Three is 600 ms of silence from a sensor that should be delivering ~30 fps.
+STALL_TICKS = 3
 
 
-class Illuminator:
-    """The LM3643 over raw i2c. Torch only: this driver never fires flash,
-    which would need strobe synchronisation the sensor does not expose yet."""
-
-    def __init__(self, bus, addr, brightness):
-        self.path = f"/dev/i2c-{bus}"
-        self.addr = addr
-        self.brightness = brightness
-        self.on = False
-        self._fd = None
-
-    def _open(self):
-        if self._fd is None:
-            # I2C_SLAVE = 0x0703; set the target address once per fd.
-            import fcntl
-
-            self._fd = os.open(self.path, os.O_RDWR)
-            fcntl.ioctl(self._fd, 0x0703, self.addr)
-        return self._fd
-
-    def _write(self, reg, value):
-        os.write(self._open(), bytes([reg, value]))
-
-    def set(self, on):
-        if on == self.on:
-            return
-        if on:
-            self._write(LM3643_TORCH_LED1, self.brightness)
-            self._write(LM3643_TORCH_LED2, self.brightness)
-            self._write(LM3643_ENABLE, LM3643_TORCH_BOTH)
-        else:
-            self._write(LM3643_ENABLE, LM3643_STANDBY)
-        self.on = on
-        log(f"illuminator {'on' if on else 'off'}")
-
-    def close(self):
-        try:
-            self.set(False)
-        finally:
-            if self._fd is not None:
-                os.close(self._fd)
-                self._fd = None
-
+def sd_notify(state):
+    """Best-effort sd_notify. Absent NOTIFY_SOCKET this is a no-op, which is
+    what we want when the relay is run by hand."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sk:
+            sk.connect(addr)
+            sk.sendall(state.encode())
+    except OSError:
+        pass
 
 def log(msg):
     print(f"hm1092-relay: {msg}", flush=True)
@@ -138,11 +125,33 @@ def to_gray8(buf, w, h, stride, scale, rotate180):
 
 def compute_scale(raw_u16, target_p99=235.0):
     """Autoscale from the 99th percentile so a few hot pixels cannot crush the
-    image, recomputed rarely — per frame it would pump exposure visibly."""
+    image."""
     p99 = float(np.percentile(raw_u16, 99))
     if p99 < 1.0:
         return None
     return target_p99 / p99
+
+
+def scale_due(frames):
+    """When to recompute the autoscale.
+
+    Not on frame 0. The torch has just been told to light and the sensor's
+    exposure loop has not settled, so frame 0 is dark; scaling from it derives
+    a large multiplier that then blows out the next 30 frames, and the whole
+    burst comes back either dark or clipped. That is a real failure mode, not
+    a theoretical one: it produced a 15-frame attempt whose best match
+    distance was 0.48 while the very next attempt, against a warm sensor,
+    matched on frame 0 at 0.30.
+
+    So: skip the first few frames entirely, track every frame while the
+    exposure loop settles, then drop to a slow cadence because per-frame
+    rescaling pumps the image visibly.
+    """
+    if frames < 3:
+        return False
+    if frames < 13:
+        return True
+    return frames % 30 == 0
 
 
 def main():
@@ -151,14 +160,21 @@ def main():
                     help="IPU ISYS capture node fed by the HM1092")
     ap.add_argument("-o", "--sink", required=True,
                     help="v4l2loopback node to publish on")
-    ap.add_argument("-W", "--width", type=int, default=1296)
-    ap.add_argument("-H", "--height", type=int, default=736)
-    ap.add_argument("--i2c-bus", type=int, default=2)
+    ap.add_argument("-W", "--width", type=int, required=True)
+    ap.add_argument("-H", "--height", type=int, required=True)
+    ap.add_argument("--i2c-bus", type=int, required=True)
     ap.add_argument("--i2c-addr", type=lambda s: int(s, 0), default=0x63)
-    ap.add_argument("--torch", type=int, default=40,
-                    help="LM3643 torch brightness, 0-127")
+    ap.add_argument("--torch", type=int, required=True,
+                    help=f"LM3643 torch brightness, 0-{TORCH_MAX}. The OEM "
+                         "value is 40; see lm3643.py before raising it")
     ap.add_argument("--no-torch", action="store_true",
                     help="leave the illuminator alone (ambient NIR only)")
+    ap.add_argument("--max-illumination-ms", type=int, default=8000,
+                    help="hard cap on a single continuous emitter burst")
+    ap.add_argument("--duty-window-s", type=float, default=60.0,
+                    help="rolling window over which the duty limit applies")
+    ap.add_argument("--duty-fraction", type=float, default=0.5,
+                    help="fraction of that window the emitter may be lit")
     ap.add_argument("--fixed-scale", action="store_true",
                     help="plain 10->8 bit shift instead of autoscaling")
     ap.add_argument("--rotate180", action="store_true",
@@ -168,9 +184,35 @@ def main():
                          "invariant, so an upside-down frame finds no face")
     args = ap.parse_args()
 
-    w, h = args.width, args.height
-    lamp = Illuminator(args.i2c_bus, args.i2c_addr, args.torch)
+    if not 0 <= args.torch <= TORCH_MAX:
+        ap.error(f"--torch {args.torch} outside 0-{TORCH_MAX}")
 
+    w, h = args.width, args.height
+    lamp = Illuminator(args.i2c_bus, args.i2c_addr, args.torch,
+                       max_burst_s=args.max_illumination_ms / 1000.0,
+                       duty_window_s=args.duty_window_s,
+                       duty_fraction=args.duty_fraction,
+                       log=log)
+
+    # Signals arrive on a pipe so they can be selected on alongside the
+    # devices. A handler that only flips a flag is useless if the process is
+    # parked in select() with no other reason to wake.
+    wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    signal.set_wakeup_fd(wake_w)
+
+    stop = False
+
+    def on_signal(_sig, _frm):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    # Claim the sink before anything else. Holding the OUTPUT side open is the
+    # thing that stops a second producer injecting frames, so it is acquired
+    # first and released last, and the process exits nonzero if it cannot be
+    # had. See the trust model above.
     sink = Device(args.sink)
     sink.open()
     sink.set_format(BufferType.VIDEO_OUTPUT, w, h, "GREY")
@@ -187,21 +229,16 @@ def main():
     sink.write(black)
 
     log(f"publishing {w}x{h} GREY on {args.sink}")
-
-    stop = False
-
-    def on_signal(_sig, _frm):
-        nonlocal stop
-        stop = True
-
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
+    sd_notify("READY=1")
 
     consumers = 0
-    source = None
+    dev = None
+    cap = None
+    stream = None
     stride = w * 2
     scale = None
     frames = 0
+    empty_ticks = 0
 
     def drain_events():
         nonlocal consumers
@@ -214,81 +251,147 @@ def main():
                 changed = True
         return changed
 
+    def drain_wakeups():
+        try:
+            os.read(wake_r, 64)
+        except BlockingIOError:
+            pass
+
     def open_source():
-        dev = Device(args.source)
-        dev.open()
-        dev.set_format(BufferType.VIDEO_CAPTURE, w, h, "BA10")
+        d = Device(args.source)
+        d.open()
+        d.set_format(BufferType.VIDEO_CAPTURE, w, h, "BA10")
         # linuxpy's Format drops bytesperline, so go to the raw struct. It is
         # not derivable from sizeimage either: the IPU appends a spare line, so
         # sizeimage is stride * (height + 1).
-        raw_fmt = get_raw_format(dev.fileno(), BufferType.VIDEO_CAPTURE)
-        return dev, raw_fmt.fmt.pix.bytesperline
+        raw_fmt = get_raw_format(d.fileno(), BufferType.VIDEO_CAPTURE)
+        c = VideoCapture(d)
+        c.open()
+        return d, c, iter(c), raw_fmt.fmt.pix.bytesperline
 
-    # Iterating a linuxpy Device wraps it in a VideoCapture context manager and
-    # streams on and off around the loop, so there is nothing to start or stop
-    # by hand — Device has stream_on/stream_off, not start/stop, and calling
-    # the latter raises AttributeError.
+    def close_source(reason):
+        """The single teardown path. Torch first, always.
+
+        Ordering matters: darkening the emitter cannot fail in a way that
+        leaves it lit, whereas closing V4L2 handles can block. Doing it in the
+        other order means a hung close leaves the LED on.
+        """
+        nonlocal dev, cap, stream, scale, frames, empty_ticks
+        lamp.set(False)
+        for obj in (cap, dev):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:  # noqa: BLE001 - teardown is best effort
+                    pass
+        dev = cap = stream = None
+        scale = None
+        frames = 0
+        empty_ticks = 0
+        if reason:
+            log(reason)
 
     try:
         while not stop:
             if drain_events():
                 log(f"consumers: {consumers}")
 
-            if consumers > 0 and source is None:
-                if not args.no_torch:
-                    lamp.set(True)
-                try:
-                    source, stride = open_source()
-                    log(f"source stride {stride} bytes ({w} px/line)")
-                except Exception as e:  # noqa: BLE001 - report and back off
-                    log(f"cannot open {args.source}: {e}")
-                    lamp.set(False)
-                    time.sleep(1.0)
+            if consumers > 0 and dev is None:
+                if not args.no_torch and not lamp.assert_on():
+                    # Budget exhausted. Publish black and wait it out rather
+                    # than streaming useless dark frames at a consumer.
+                    log("emitter unavailable, holding dark")
+                    select.select([sink, wake_r], [], [], TICK_S)
+                    drain_wakeups()
                     continue
-                scale = None
-                frames = 0
-                log("streaming")
+                try:
+                    dev, cap, stream, stride = open_source()
+                    log(f"source stride {stride} bytes ({w} px/line)")
+                    log("streaming")
+                except Exception as e:  # noqa: BLE001 - report and back off
+                    close_source(f"cannot open {args.source}: {e}")
+                    select.select([sink, wake_r], [], [], 1.0)
+                    drain_wakeups()
+                    continue
 
-            if consumers == 0 and source is not None:
-                source.close()
-                source = None
-                lamp.set(False)
+            if consumers == 0 and dev is not None:
+                close_source("idle")
                 # One black frame so a consumer that raced the teardown sees
                 # darkness rather than the last lit frame of a face.
                 try:
                     sink.write(black)
-                except Exception:
+                except Exception:  # noqa: BLE001
                     pass
-                log("idle")
 
-            if source is None:
-                time.sleep(0.1)
+            if dev is None:
+                # Block on the sink's event fd rather than polling. A consumer
+                # attaching wakes this immediately, which is one less source
+                # of latency between presence and the first lit frame.
+                select.select([sink, wake_r], [], [sink], None if not stop else 0)
+                drain_wakeups()
                 continue
 
-            for frame in source:
-                if stop or drain_events() and consumers == 0:
-                    break
-                buf = bytes(frame)
-                if len(buf) < stride * h:
-                    continue
-                if not args.fixed_scale and (frames % 30 == 0):
-                    scale = compute_scale(as_u16(buf, w, h, stride))
-                sink.write(to_gray8(buf, w, h, stride,
-                                    None if args.fixed_scale else scale,
-                                    args.rotate180))
-                frames += 1
-    finally:
-        if source is not None:
+            # Caps are checked every pass; the registers are re-asserted on a
+            # slower cadence. The part can be reset without telling us and the
+            # symptom is silent: frames keep arriving, just dark. Re-asserting
+            # every frame would put 30 i2c writes/s on the bus for nothing.
+            if not args.no_torch and frames and frames % 30 == 0:
+                lamp.assert_on()
+            if not args.no_torch and not lamp.tick():
+                close_source("emitter cap reached, dropping source")
+                try:
+                    sink.write(black)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+
+            r, _, _ = select.select([dev, wake_r], [], [], TICK_S)
+            drain_wakeups()
+            if stop:
+                break
+            if not r or dev not in r:
+                empty_ticks += 1
+                if empty_ticks >= STALL_TICKS:
+                    close_source(f"source stalled ({STALL_TICKS} empty ticks), "
+                                 "rebuilding")
+                continue
+            empty_ticks = 0
+
             try:
-                source.close()
-            except Exception:
-                pass
+                frame = next(stream)
+            except StopIteration:
+                close_source("source ended, rebuilding")
+                continue
+            except OSError as e:
+                close_source(f"source read failed: {e}, rebuilding")
+                continue
+
+            buf = bytes(frame)
+            if len(buf) < stride * h:
+                continue
+            if not args.fixed_scale and scale_due(frames):
+                scale = compute_scale(as_u16(buf, w, h, stride))
+            # Until the first autoscale lands, publish with the plain shift
+            # rather than a scale derived from an unsettled frame.
+            sink.write(to_gray8(buf, w, h, stride,
+                                None if args.fixed_scale else scale,
+                                args.rotate180))
+            frames += 1
+    finally:
+        sd_notify("STOPPING=1")
+        close_source(None)
         lamp.close()
         try:
             sink.unsubscribe_event(V4L2_EVENT_PRI_CLIENT_USAGE)
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
-        sink.close()
+        try:
+            sink.close()
+        except Exception:  # noqa: BLE001
+            pass
+        signal.set_wakeup_fd(-1)
+        os.close(wake_w)
+        os.close(wake_r)
         log("stopped")
 
 

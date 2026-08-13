@@ -30,6 +30,20 @@ python3.pkgs.buildPythonApplication {
   installPhase = ''
     runHook preInstall
     install -Dm755 hm1092-relay $out/bin/hm1092-relay
+    # lm3643.py sits next to the script because the script adds its
+    # own directory to sys.path. Shipping one copy per tool would
+    # reintroduce exactly the drift this module was made to end.
+    install -Dm644 lm3643.py $out/bin/lm3643.py
+
+    # Standalone emitter control, so the unit can force standby before it
+    # starts and after it stops without loading the relay. The start-side call
+    # is the one that matters: if the previous instance died to SIGKILL the
+    # torch is still lit, and nothing else will turn it off.
+    {
+      echo '#!${python3.interpreter}'
+      cat lm3643.py
+    } > $out/bin/hm1092-torch
+    chmod 755 $out/bin/hm1092-torch
     runHook postInstall
   '';
 

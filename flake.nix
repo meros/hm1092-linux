@@ -60,10 +60,28 @@
         }
       );
 
-      checks = forAllSystems (system: {
-        capture = self.packages.${system}.hm1092-capture;
-        driver = self.packages.${system}.hm1092;
-      });
+      checks = forAllSystems (
+        system:
+        let
+          pkgs = pkgsFor system;
+        in
+        {
+          capture = self.packages.${system}.hm1092-capture;
+          driver = self.packages.${system}.hm1092;
+          relay = self.packages.${system}.hm1092-relay;
+
+          # The emitter caps are the one thing here whose regression is a
+          # physical hazard rather than a broken feature, so they gate the
+          # build. No hardware needed: the i2c writes and the clock are both
+          # substituted.
+          emitter-safety = pkgs.runCommand "hm1092-emitter-safety" { } ''
+            cp -r ${./tools} tools
+            cp -r ${./tests} tests
+            ${pkgs.python3}/bin/python3 tests/test_lm3643.py
+            touch $out
+          '';
+        }
+      );
 
       formatter = forAllSystems (system: (pkgsFor system).nixfmt-tree);
     };

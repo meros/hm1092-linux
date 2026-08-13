@@ -25,17 +25,14 @@ import tempfile
 import zlib
 
 SENSOR = "hm1092"
-# TI LM3643 dual flash driver, as fitted next to the sensor on ThinkPad X9.
-# Register 0x00 is a read-only ID; 0x01 is Enable. Torch mode is bits [3:2]=10,
-# the two low bits enable LED1/LED2. Brightness 40 matches IRFlashLedIntensity
-# in Intel's hm1092.inf.
-LM3643_ADDR = 0x63
-LM3643_REG_ENABLE = 0x01
-LM3643_REG_TORCH_LED1 = 0x05
-LM3643_REG_TORCH_LED2 = 0x06
-LM3643_TORCH_ON = 0x0B
-LM3643_STANDBY = 0x00
-DEFAULT_TORCH = 40
+
+# The LM3643 register map, the brightness default and the emitter caps all live
+# in lm3643.py so this tool and the relay cannot drift apart. They had drifted
+# already: this file used to carry its own copy of the map.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lm3643 import TORCH_DEFAULT, TORCH_MAX, Illuminator  # noqa: E402
+
+DEFAULT_TORCH = TORCH_DEFAULT
 
 
 def run(cmd, **kw):
@@ -93,16 +90,37 @@ def configure(mdev, g, sensor_ent, csi, cap, width, height, code):
              "%s [fmt:%s/%dx%d]" % (target, code, width, height)])
 
 
+_lamp = None
+
+
 def torch(bus, on, brightness=DEFAULT_TORCH):
-    """Drive the LM3643 IR emitter. Returns False if the bus is unusable."""
-    def wr(reg, val):
-        return run(["i2cset", "-y", str(bus), hex(LM3643_ADDR),
-                    hex(reg), hex(val)]).returncode == 0
-    if on:
-        wr(LM3643_REG_TORCH_LED1, brightness)
-        wr(LM3643_REG_TORCH_LED2, brightness)
-        return wr(LM3643_REG_ENABLE, LM3643_TORCH_ON)
-    return wr(LM3643_REG_ENABLE, LM3643_STANDBY)
+    """Drive the LM3643 IR emitter. Returns False if the bus is unusable.
+
+    Goes through lm3643.Illuminator rather than shelling out to i2cset, so a
+    one-shot capture gets the same burst cap and duty limit the relay does. A
+    debug tool that can leave the emitter lit is exactly as much of an eye
+    hazard as a daemon that can.
+    """
+    global _lamp
+    try:
+        if _lamp is None:
+            _lamp = Illuminator(bus, brightness=brightness, log=lambda m: None)
+        if on:
+            return _lamp.assert_on()
+        _lamp.set(False)
+        return True
+    except OSError:
+        return False
+
+
+def torch_off():
+    """Idempotent, and safe to call from a finally that may never have lit."""
+    global _lamp
+    if _lamp is not None:
+        try:
+            _lamp.close()
+        finally:
+            _lamp = None
 
 
 def sensor_i2c_bus(sensor_ent):
@@ -177,7 +195,9 @@ def main():
     ap.add_argument("--exposure", type=int, default=None)
     ap.add_argument("--gain", type=int, default=None, help="analogue gain")
     ap.add_argument("--torch-brightness", type=int, default=DEFAULT_TORCH,
-                    help="LM3643 torch level, 0-127 (default: %d)" % DEFAULT_TORCH)
+                    choices=range(0, TORCH_MAX + 1), metavar="0-%d" % TORCH_MAX,
+                    help="LM3643 torch level (default: %d, the OEM value; see "
+                         "lm3643.py before raising it)" % DEFAULT_TORCH)
     ap.add_argument("--no-torch", action="store_true",
                     help="leave the IR illuminator off")
     ap.add_argument("--no-rotate", action="store_true",
@@ -229,7 +249,16 @@ def main():
               "SGRBG10_1X10")
 
     if args.configure_only:
-        print(node)
+        # Shell-sourceable, because the relay unit consumes this to build its
+        # argument list. Emitting the i2c bus here rather than hardcoding it in
+        # the unit matters: the bus number moves with probe order, and a stale
+        # number means the relay drives whatever else answers at 0x63.
+        print("HM1092_NODE=%s" % node)
+        print("HM1092_WIDTH=%d" % args.width)
+        print("HM1092_HEIGHT=%d" % args.height)
+        print("HM1092_I2C_BUS=%s" % ("" if bus is None else bus))
+        if subdev:
+            print("HM1092_SUBDEV=%s" % subdev)
         return
 
     ctrls = []
@@ -254,7 +283,6 @@ def main():
             print("warning: /dev/i2c-%d missing (modprobe i2c-dev); "
                   "illuminator left off" % bus, file=sys.stderr)
         else:
-            need("i2cset")
             lit = torch(bus, True, args.torch_brightness)
             if not lit:
                 print("warning: could not enable the illuminator",
@@ -267,7 +295,7 @@ def main():
              "--stream-to=%s" % tmp, "--stream-poll"], timeout=60)
     finally:
         if lit:
-            torch(bus, False)
+            torch_off()
 
     gray, n, lo, hi = decode(tmp, args.width, args.height, stride, frame_size,
                              not args.no_rotate, not args.raw)
