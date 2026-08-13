@@ -16,12 +16,39 @@ kernel 7.1.
 | `hm1092` | v4l2 subdev driver: 1296x736 and 648x368, RAW10 mono, exposure / analogue + digital gain / vblank / test pattern |
 | `ipu-bridge` | rebuilt with `HM1092` in its sensor table, plus a DMI quirk for the X9-14's inverted module |
 | `hm1092-capture` | one command from cold hardware to a PNG, illuminator included |
+| `hm1092-relay` | publishes the sensor as an 8-bit grayscale v4l2loopback node so OpenCV consumers (howdy, face unlock) can read it, lighting the emitter only while something is attached |
 | NixOS module | `hardware.hm1092.enable = true;` |
 | DKMS | for everyone else |
 
 Not done yet: no in-kernel driver for the **LM3643** IR emitter, so nothing
-strobes it per-frame. `hm1092-capture` drives it in torch mode over i2c for the
-duration of a capture. See [Illuminator](#illuminator).
+strobes it per-frame. `hm1092-capture` and `hm1092-relay` drive it in torch
+mode over i2c while they are capturing. See [Illuminator](#illuminator).
+
+### Face unlock
+
+```nix
+hardware.hm1092 = {
+  enable = true;
+  relay = {
+    enable = true;
+    sink = "/dev/video45";   # a v4l2loopback node you allocate
+    group = "howdy";         # not "video" — see below
+    rotate180 = true;        # if the module is mounted inverted
+  };
+};
+```
+
+Point howdy's `device_path` at the sink and enrol. Two things to get right:
+
+- **Re-enrol.** Face models are wavelength-specific; anything trained against a
+  visible-light camera will not match an IR frame.
+- **Group.** Whoever can open the sink's OUTPUT side can inject frames, and an
+  injected frame is a face-unlock bypass needing neither a photo nor physical
+  access. Give the node a group holding only the accounts allowed to
+  authenticate, not `video`.
+
+dlib's detector is not rotation invariant, which is why `rotate180` matters:
+upside down it finds no face at all rather than a worse one.
 
 ## Quick start — NixOS
 
