@@ -183,15 +183,20 @@ in
         let
           relay = pkgs.callPackage ./relay.nix { };
           capture = pkgs.callPackage ./capture.nix { };
+          # The relay records the bus it resolved; this reads it back. Do NOT
+          # "helpfully" sweep every /dev/i2c-* instead: address 0x63 is not
+          # unique to the LM3643, and writing a standby value to whatever else
+          # answers there on another bus is a good way to break an unrelated
+          # device. If the bus is unknown there is nothing safe to do.
           torchOff = pkgs.writeShellScript "hm1092-torch-off" ''
-            # Best effort by design: this runs before the pipeline is known to
-            # exist and after it may have gone away. Try every i2c bus that
-            # answers rather than guessing, because the bus number moves with
-            # probe order.
-            for dev in /dev/i2c-*; do
-              [ -e "$dev" ] || continue
-              ${relay}/bin/hm1092-torch --bus "''${dev##*/i2c-}" off >/dev/null 2>&1 || true
-            done
+            bus_file=/run/hm1092/i2c-bus
+            [ -r "$bus_file" ] || exit 0
+            bus=$(cat "$bus_file" 2>/dev/null) || exit 0
+            case "$bus" in
+              "" | *[!0-9]*) exit 0 ;;
+            esac
+            [ -e "/dev/i2c-$bus" ] || exit 0
+            ${relay}/bin/hm1092-torch --bus "$bus" off >/dev/null 2>&1 || true
             exit 0
           '';
         in
@@ -261,6 +266,11 @@ in
               echo "hm1092-relay: without it the emitter cannot be turned off" >&2
               exit 1
             fi
+
+            # Record the bus before streaming, so ExecStopPost and the sleep
+            # hook can darken the emitter without re-walking the media graph.
+            mkdir -p /run/hm1092
+            printf '%s' "$HM1092_I2C_BUS" > /run/hm1092/i2c-bus
 
             echo "hm1092-relay: source $HM1092_NODE -> sink ${cfg.relay.sink}" \
                  "(i2c-$HM1092_I2C_BUS)"
