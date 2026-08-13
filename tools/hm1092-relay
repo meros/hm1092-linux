@@ -44,7 +44,7 @@ import sys
 import time
 
 import numpy as np
-from linuxpy.video.device import BufferType, Device
+from linuxpy.video.device import BufferType, Device, get_raw_format
 
 # v4l2loopback posts this on the producer fd whenever the consumer count
 # changes: V4L2_EVENT_PRIVATE_START (0x08000000) + 0x06E00001.
@@ -108,7 +108,19 @@ def log(msg):
     print(f"hm1092-relay: {msg}", flush=True)
 
 
-def to_gray8(buf, w, h, scale):
+def as_u16(buf, w, h, stride):
+    """View the capture buffer as one 16-bit sample per pixel.
+
+    `stride` is the negotiated bytesperline, which is NOT w*2: the IPU pads
+    each line (2624 bytes for 1296 px here) and appends a spare line. Ignoring
+    it shifts every row by 16 px against the one above and the frame comes out
+    sheared into diagonal stripes."""
+    row_samples = stride // 2
+    raw = np.frombuffer(buf, dtype="<u2", count=row_samples * h)
+    return raw.reshape(h, row_samples)[:, :w]
+
+
+def to_gray8(buf, w, h, stride, scale, rotate180):
     """SGRBG10 as delivered by the IPU: one 16-bit little-endian sample per
     pixel holding a 10-bit value. Mono sensor, so the Bayer label is nominal
     and no demosaic is wanted — dropping to 8 bits is the whole conversion.
@@ -116,7 +128,9 @@ def to_gray8(buf, w, h, scale):
     `scale` maps the sensor's used range onto 0-255. A plain >>2 wastes most of
     the range: torch-lit frames sit around a mean of 280 of 1023, so a fixed
     shift yields a dim image and dlib's detector suffers for no reason."""
-    raw = np.frombuffer(buf, dtype="<u2", count=w * h).reshape(h, w)
+    raw = as_u16(buf, w, h, stride)
+    if rotate180:
+        raw = raw[::-1, ::-1]
     if scale is None:
         return (raw >> 2).astype(np.uint8)
     return np.clip(raw.astype(np.float32) * scale, 0, 255).astype(np.uint8)
@@ -147,6 +161,11 @@ def main():
                     help="leave the illuminator alone (ambient NIR only)")
     ap.add_argument("--fixed-scale", action="store_true",
                     help="plain 10->8 bit shift instead of autoscaling")
+    ap.add_argument("--rotate180", action="store_true",
+                    help="publish the frame rotated 180 degrees. Needed where "
+                         "the module is mounted inverted, which the ThinkPad "
+                         "X9-14's is; dlib's face detector is not rotation "
+                         "invariant, so an upside-down frame finds no face")
     args = ap.parse_args()
 
     w, h = args.width, args.height
@@ -156,6 +175,17 @@ def main():
     sink.open()
     sink.set_format(BufferType.VIDEO_OUTPUT, w, h, "GREY")
     sink.subscribe_event(V4L2_EVENT_PRI_CLIENT_USAGE)
+
+    black = b"\x00" * (w * h)
+    # Prime the node with one black frame. v4l2loopback only advertises
+    # CAPTURE once a producer has written something, and with
+    # exclusive_caps=1 a consumer cannot open the node before that — while
+    # this process does not write until a consumer attaches. Without this the
+    # two wait on each other and every open fails with EIO or "unsupported
+    # stream type". It also means the node reads black rather than stale while
+    # idle, which is what we want anyway.
+    sink.write(black)
+
     log(f"publishing {w}x{h} GREY on {args.sink}")
 
     stop = False
@@ -169,9 +199,9 @@ def main():
 
     consumers = 0
     source = None
+    stride = w * 2
     scale = None
     frames = 0
-    black = b"\x00" * (w * h)
 
     def drain_events():
         nonlocal consumers
@@ -188,7 +218,16 @@ def main():
         dev = Device(args.source)
         dev.open()
         dev.set_format(BufferType.VIDEO_CAPTURE, w, h, "BA10")
-        return dev
+        # linuxpy's Format drops bytesperline, so go to the raw struct. It is
+        # not derivable from sizeimage either: the IPU appends a spare line, so
+        # sizeimage is stride * (height + 1).
+        raw_fmt = get_raw_format(dev.fileno(), BufferType.VIDEO_CAPTURE)
+        return dev, raw_fmt.fmt.pix.bytesperline
+
+    # Iterating a linuxpy Device wraps it in a VideoCapture context manager and
+    # streams on and off around the loop, so there is nothing to start or stop
+    # by hand — Device has stream_on/stream_off, not start/stop, and calling
+    # the latter raises AttributeError.
 
     try:
         while not stop:
@@ -199,8 +238,8 @@ def main():
                 if not args.no_torch:
                     lamp.set(True)
                 try:
-                    source = open_source()
-                    source.start()
+                    source, stride = open_source()
+                    log(f"source stride {stride} bytes ({w} px/line)")
                 except Exception as e:  # noqa: BLE001 - report and back off
                     log(f"cannot open {args.source}: {e}")
                     lamp.set(False)
@@ -211,7 +250,6 @@ def main():
                 log("streaming")
 
             if consumers == 0 and source is not None:
-                source.stop()
                 source.close()
                 source = None
                 lamp.set(False)
@@ -231,17 +269,17 @@ def main():
                 if stop or drain_events() and consumers == 0:
                     break
                 buf = bytes(frame)
-                if len(buf) < w * h * 2:
+                if len(buf) < stride * h:
                     continue
                 if not args.fixed_scale and (frames % 30 == 0):
-                    raw = np.frombuffer(buf, dtype="<u2", count=w * h)
-                    scale = compute_scale(raw)
-                sink.write(to_gray8(buf, w, h, None if args.fixed_scale else scale))
+                    scale = compute_scale(as_u16(buf, w, h, stride))
+                sink.write(to_gray8(buf, w, h, stride,
+                                    None if args.fixed_scale else scale,
+                                    args.rotate180))
                 frames += 1
     finally:
         if source is not None:
             try:
-                source.stop()
                 source.close()
             except Exception:
                 pass

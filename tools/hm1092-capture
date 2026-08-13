@@ -188,6 +188,10 @@ def main():
                     help="also write the undecoded capture here")
     ap.add_argument("--list", action="store_true",
                     help="report the detected topology and exit")
+    ap.add_argument("--configure-only", action="store_true",
+                    help="set up the media graph, print the capture node path "
+                         "and exit; for services that stream the node "
+                         "themselves, such as hm1092-relay")
     args = ap.parse_args()
 
     for t in ("media-ctl", "v4l2-ctl"):
@@ -223,6 +227,10 @@ def main():
 
     configure(mdev, g, sensor_ent, csi, cap, args.width, args.height,
               "SGRBG10_1X10")
+
+    if args.configure_only:
+        print(node)
+        return
 
     ctrls = []
     if args.exposure is not None:
