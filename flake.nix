@@ -17,6 +17,7 @@
       # overlay carries the userspace tool.
       overlays.default = final: prev: {
         hm1092-capture = final.callPackage ./nix/capture.nix { };
+        hm1092-relay = final.callPackage ./nix/relay.nix { };
       };
 
       packages = forAllSystems (
@@ -27,6 +28,7 @@
         {
           default = pkgs.callPackage ./nix/capture.nix { };
           hm1092-capture = pkgs.callPackage ./nix/capture.nix { };
+          hm1092-relay = pkgs.callPackage ./nix/relay.nix { };
 
           # Built against nixpkgs' default kernel, mostly so `nix flake check`
           # compiles the driver. Real systems get it from nixosModules.default,

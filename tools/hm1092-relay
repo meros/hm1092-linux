@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""hm1092-relay — publish the HM1092 IR sensor as an 8-bit grayscale
+v4l2loopback node, lighting the IR illuminator while someone is watching.
+
+Why this exists
+---------------
+The sensor hands out SGRBG10 (10-bit, mono data in a Bayer-labelled container)
+on an IPU ISYS capture node. Nothing that authenticates faces can read that:
+OpenCV, and therefore howdy, wants GRAY8 or YUYV. The illuminator is a TI
+LM3643 with no kernel driver, so it has to be poked over i2c by whoever is
+capturing (see docs/IR-EMITTER-BRIEF.md).
+
+This is a shim, and it has an exit condition. Once the LM3643 has an
+LED-class-flash driver exposing torch and flash, and the sensor can be strobed
+per frame the way Windows does it, the illuminator half of this goes away. If
+libcamera grows IPU7 support with mono raw sensors, the conversion half goes
+too. Until then, a userspace relay is what makes the sensor usable.
+
+Trust model — read before changing the unit or the node's permissions
+---------------------------------------------------------------------
+This node is an authentication sensor, not a webcam. Anything that can open the
+loopback's OUTPUT side can inject frames, and injected frames are a face-unlock
+bypass that needs no photo and no physical access. Two rules follow:
+
+  1. This process holds the OUTPUT side open for the node's whole lifetime, so
+     no second producer can claim it. Do not add a "reopen on idle" path.
+  2. The node must not be group `video` like an ordinary camera. Give it a
+     dedicated group holding only the accounts allowed to authenticate.
+
+Reading the node is a privacy question rather than a bypass, and gating it on
+consumer-attached keeps the illuminator dark and the stream empty the rest of
+the time.
+
+The illuminator runs in continuous torch while a consumer is attached, which is
+harder on the LED than per-frame strobe. Keep attempts short and brightness
+modest; this is the main reason the flash-driver work stays on the roadmap.
+"""
+
+import argparse
+import os
+import select
+import signal
+import sys
+import time
+
+import numpy as np
+from linuxpy.video.device import BufferType, Device
+
+# v4l2loopback posts this on the producer fd whenever the consumer count
+# changes: V4L2_EVENT_PRIVATE_START (0x08000000) + 0x06E00001.
+V4L2_EVENT_PRI_CLIENT_USAGE = 0x10E00001
+
+# LM3643 registers (docs/IR-EMITTER-BRIEF.md). The map differs from the public
+# datasheet: 0x00 is a read-only ID, 0x01 is Enable.
+LM3643_ENABLE = 0x01
+LM3643_TORCH_LED1 = 0x05
+LM3643_TORCH_LED2 = 0x06
+# Enable bits [1:0] = LED1|LED2, bits [3:2] = mode (10 = torch).
+LM3643_TORCH_BOTH = 0x0B
+LM3643_STANDBY = 0x00
+
+
+class Illuminator:
+    """The LM3643 over raw i2c. Torch only: this driver never fires flash,
+    which would need strobe synchronisation the sensor does not expose yet."""
+
+    def __init__(self, bus, addr, brightness):
+        self.path = f"/dev/i2c-{bus}"
+        self.addr = addr
+        self.brightness = brightness
+        self.on = False
+        self._fd = None
+
+    def _open(self):
+        if self._fd is None:
+            # I2C_SLAVE = 0x0703; set the target address once per fd.
+            import fcntl
+
+            self._fd = os.open(self.path, os.O_RDWR)
+            fcntl.ioctl(self._fd, 0x0703, self.addr)
+        return self._fd
+
+    def _write(self, reg, value):
+        os.write(self._open(), bytes([reg, value]))
+
+    def set(self, on):
+        if on == self.on:
+            return
+        if on:
+            self._write(LM3643_TORCH_LED1, self.brightness)
+            self._write(LM3643_TORCH_LED2, self.brightness)
+            self._write(LM3643_ENABLE, LM3643_TORCH_BOTH)
+        else:
+            self._write(LM3643_ENABLE, LM3643_STANDBY)
+        self.on = on
+        log(f"illuminator {'on' if on else 'off'}")
+
+    def close(self):
+        try:
+            self.set(False)
+        finally:
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+
+
+def log(msg):
+    print(f"hm1092-relay: {msg}", flush=True)
+
+
+def to_gray8(buf, w, h, scale):
+    """SGRBG10 as delivered by the IPU: one 16-bit little-endian sample per
+    pixel holding a 10-bit value. Mono sensor, so the Bayer label is nominal
+    and no demosaic is wanted — dropping to 8 bits is the whole conversion.
+
+    `scale` maps the sensor's used range onto 0-255. A plain >>2 wastes most of
+    the range: torch-lit frames sit around a mean of 280 of 1023, so a fixed
+    shift yields a dim image and dlib's detector suffers for no reason."""
+    raw = np.frombuffer(buf, dtype="<u2", count=w * h).reshape(h, w)
+    if scale is None:
+        return (raw >> 2).astype(np.uint8)
+    return np.clip(raw.astype(np.float32) * scale, 0, 255).astype(np.uint8)
+
+
+def compute_scale(raw_u16, target_p99=235.0):
+    """Autoscale from the 99th percentile so a few hot pixels cannot crush the
+    image, recomputed rarely — per frame it would pump exposure visibly."""
+    p99 = float(np.percentile(raw_u16, 99))
+    if p99 < 1.0:
+        return None
+    return target_p99 / p99
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("-i", "--source", default="/dev/video8",
+                    help="IPU ISYS capture node fed by the HM1092")
+    ap.add_argument("-o", "--sink", required=True,
+                    help="v4l2loopback node to publish on")
+    ap.add_argument("-W", "--width", type=int, default=1296)
+    ap.add_argument("-H", "--height", type=int, default=736)
+    ap.add_argument("--i2c-bus", type=int, default=2)
+    ap.add_argument("--i2c-addr", type=lambda s: int(s, 0), default=0x63)
+    ap.add_argument("--torch", type=int, default=40,
+                    help="LM3643 torch brightness, 0-127")
+    ap.add_argument("--no-torch", action="store_true",
+                    help="leave the illuminator alone (ambient NIR only)")
+    ap.add_argument("--fixed-scale", action="store_true",
+                    help="plain 10->8 bit shift instead of autoscaling")
+    args = ap.parse_args()
+
+    w, h = args.width, args.height
+    lamp = Illuminator(args.i2c_bus, args.i2c_addr, args.torch)
+
+    sink = Device(args.sink)
+    sink.open()
+    sink.set_format(BufferType.VIDEO_OUTPUT, w, h, "GREY")
+    sink.subscribe_event(V4L2_EVENT_PRI_CLIENT_USAGE)
+    log(f"publishing {w}x{h} GREY on {args.sink}")
+
+    stop = False
+
+    def on_signal(_sig, _frm):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    consumers = 0
+    source = None
+    scale = None
+    frames = 0
+    black = b"\x00" * (w * h)
+
+    def drain_events():
+        nonlocal consumers
+        changed = False
+        while select.select([], [], [sink], 0)[2]:
+            ev = sink.deque_event()
+            count = int.from_bytes(bytes(ev.u)[:4], "little")
+            if count != consumers:
+                consumers = count
+                changed = True
+        return changed
+
+    def open_source():
+        dev = Device(args.source)
+        dev.open()
+        dev.set_format(BufferType.VIDEO_CAPTURE, w, h, "BA10")
+        return dev
+
+    try:
+        while not stop:
+            if drain_events():
+                log(f"consumers: {consumers}")
+
+            if consumers > 0 and source is None:
+                if not args.no_torch:
+                    lamp.set(True)
+                try:
+                    source = open_source()
+                    source.start()
+                except Exception as e:  # noqa: BLE001 - report and back off
+                    log(f"cannot open {args.source}: {e}")
+                    lamp.set(False)
+                    time.sleep(1.0)
+                    continue
+                scale = None
+                frames = 0
+                log("streaming")
+
+            if consumers == 0 and source is not None:
+                source.stop()
+                source.close()
+                source = None
+                lamp.set(False)
+                # One black frame so a consumer that raced the teardown sees
+                # darkness rather than the last lit frame of a face.
+                try:
+                    sink.write(black)
+                except Exception:
+                    pass
+                log("idle")
+
+            if source is None:
+                time.sleep(0.1)
+                continue
+
+            for frame in source:
+                if stop or drain_events() and consumers == 0:
+                    break
+                buf = bytes(frame)
+                if len(buf) < w * h * 2:
+                    continue
+                if not args.fixed_scale and (frames % 30 == 0):
+                    raw = np.frombuffer(buf, dtype="<u2", count=w * h)
+                    scale = compute_scale(raw)
+                sink.write(to_gray8(buf, w, h, None if args.fixed_scale else scale))
+                frames += 1
+    finally:
+        if source is not None:
+            try:
+                source.stop()
+                source.close()
+            except Exception:
+                pass
+        lamp.close()
+        try:
+            sink.unsubscribe_event(V4L2_EVENT_PRI_CLIENT_USAGE)
+        except Exception:
+            pass
+        sink.close()
+        log("stopped")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
