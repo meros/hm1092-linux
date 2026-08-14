@@ -123,10 +123,38 @@ def to_gray8(buf, w, h, stride, scale, rotate180):
     return np.clip(raw.astype(np.float32) * scale, 0, 255).astype(np.uint8)
 
 
+# 10-bit samples in a 16-bit container: the value a saturated pixel reports.
+SENSOR_MAX = 1023
+
+
 def compute_scale(raw_u16, target_p99=235.0):
-    """Autoscale from the 99th percentile so a few hot pixels cannot crush the
-    image."""
-    p99 = float(np.percentile(raw_u16, 99))
+    """Autoscale from the 99th percentile of the UNSATURATED samples.
+
+    The percentile is there so a few hot pixels cannot crush the image, and
+    for hot pixels one percent of headroom is plenty. A saturated *region* is
+    a different animal: a window in frame, or a specular return off something
+    close, pins more than a percent of the frame at the sensor ceiling. The
+    percentile then reports the ceiling, the scale collapses to
+    ceiling/target, and everything that is not saturated -- which includes
+    the face -- is squeezed into the bottom eighth of the output range.
+
+    Seen once on this hardware: a whole 86-frame burst at mean 31 with the
+    output maximum sitting exactly on the 99th percentile, which is the
+    arithmetic signature of at least one percent of the frame being pinned.
+    The emitter was lit and the subject was properly exposed in the raw data
+    the entire time; only the mapping to 8 bits was wrong. Downstream that
+    reads as a darkness fault, so a user gets told it is too dark to see on a
+    camera carrying its own illuminator.
+
+    Excluding the pinned samples costs one comparison over the frame and
+    changes nothing in the ordinary case, where there are none.
+    """
+    usable = raw_u16[raw_u16 < SENSOR_MAX]
+    # Genuinely saturated everywhere: there is no unsaturated scene left to
+    # protect, so fall back rather than scale from a handful of stragglers.
+    if usable.size < raw_u16.size // 100:
+        usable = raw_u16
+    p99 = float(np.percentile(usable, 99))
     if p99 < 1.0:
         return None
     return target_p99 / p99

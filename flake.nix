@@ -80,6 +80,17 @@
             ${pkgs.python3}/bin/python3 tests/test_lm3643.py
             touch $out
           '';
+
+          # The 10->8 bit mapping. Not a hazard like the emitter caps, but a
+          # silent one: a scale chosen badly leaves the emitter lit, the
+          # sensor exposed and the face plainly visible in the raw data while
+          # everything downstream concludes the camera cannot see.
+          autoscale = pkgs.runCommand "hm1092-autoscale" { } ''
+            cp -r ${./tools} tools
+            cp -r ${./tests} tests
+            ${pkgs.python3.withPackages (ps: [ ps.numpy ])}/bin/python3 tests/test_autoscale.py
+            touch $out
+          '';
         }
       );
 
