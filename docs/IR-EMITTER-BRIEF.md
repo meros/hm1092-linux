@@ -63,19 +63,24 @@ silently dropped and read back as `0x00`.
 
 Enable register (`0x01`) bit layout:
 
-| Bits | Meaning |
+| Bits | Meaning (TI SNVS967A §9.6.1) |
 |---|---|
 | `[1:0]` | LED1 / LED2 enable |
 | `[3:2]` | mode: `00` standby, `01` IR drive, `10` torch, `11` flash |
-| `[4]` | strobe enable *(inferred, untested)* |
-| `[5]` | strobe type *(inferred, untested)* |
-| `[6]` | TX pin enable *(inferred, untested)* |
-| `[7]` | torch pin enable *(inferred, untested)* |
+| `[4]` | TORCH/TEMP pin enable |
+| `[5]` | strobe enable |
+| `[6]` | strobe type: `0` level, `1` edge (edge is not valid in IR mode) |
+| `[7]` | TX pin enable |
 
-Only the low four bits are confirmed. Writing `0x0b` (LED1+LED2, torch) works
-and visibly lights the scene; the captured mean level goes 33 → 141. Writing
-`0x8b` reads back as `0x8f`, so bit 2 is forced when bit 7 is set — worth
-understanding before trusting the upper nibble.
+An earlier version of this table guessed bits 4-7 in the wrong order; the
+datasheet layout above is the one to trust. Writing `0x0b` (LED1+LED2, torch)
+works and visibly lights the scene; the captured mean level goes 33 → 141.
+
+**Current trap.** IR drive and flash modes use the *flash* brightness registers
+(`0x03`/`0x04`), not the torch ones: `I ≈ code × 11.725 mA + 10.9 mA`, against
+`code × 1.4 mA + 0.977 mA` for torch. They power up at `0x3f` = 729 mA. Torch
+code 40 (57 mA) corresponds to flash code 4 (58 mA). Write and read back the
+flash registers before entering either mode.
 
 Known-good sequence:
 
@@ -112,9 +117,27 @@ Points to get right:
   the sensor's `flash-leds` property probably needs a bridge change too. Note
   the sensor's SSDB reports `flashsupport = 3`.
 
-## Per-frame strobe — the open question
+## Per-frame strobe
 
-This is the interesting part and the least understood. Candidate leads:
+**Result (2026-10-25): not available as the hardware is configured today.**
+
+- The firmware gives the emitter no GPIO. `\_SB.FLM1._CRS`, evaluated with
+  `acpi_call`, returns one resource: I2cSerialBus, 400 kHz, address 0x63 on
+  `\_SB.PC00.I2C2`. The GpioIo that `_CRS` adds when the NVS flag `F1GT` is 1
+  (SSDT22) is absent, so `F1GT` is 0 on this machine.
+- The sensor does not drive the emitter. With the relay stopped, the LM3643 in
+  IR drive mode with level strobe enabled (`0x01 = 0x27`, flash current code 4)
+  and the sensor streaming with the driver's init (`0x0350 = 0x53`), 20 frames
+  read a 10-bit mean of 32, identical to the emitter in standby (32); torch at
+  code 40 read 41. Not one frame received light.
+- Still open: a board trace from the sensor to `STROBE` with the sensor's strobe
+  output switched off. `0x0350` as the strobe control is a guess from the SMIA
+  range; settling it means extracting the strobe sequence from `hm1092.sys`.
+
+IR drive mode is the mechanism to use if strobe is ever found: STROBE high
+gates the LED current directly, with no ramp (§9.3.3).
+
+The leads that led here:
 
 - The HM1092 init sequence writes `0x0350 = 0x53`, which is in the SMIA
   strobe-control region and is a strong candidate for the sensor's strobe
@@ -162,9 +185,8 @@ row; it is not measured yet, and `verify_live.py --pattern` checks it.
 What strobe would add: with the sensor driving STROBE, the LED could pulse in
 flash mode for a short exposure inside each frame, which both rejects ambient
 light (a 3 ms exposure takes a tenth of the ambient a 31 ms one does) and makes
-alternate frames pure. Whether STROBE is wired is still open: the emitter's
-ACPI node is `TXNW3643:01` on i2c-2; read its `_CRS` (and the `INT3472` GPIO
-map) in a DSDT dump for a GpioIo/GpioInt beyond privacy and avdd.
+alternate frames pure. As tested above, neither the SoC nor the sensor drives
+STROBE today, so the software schedule is what runs.
 
 ## Testing
 
