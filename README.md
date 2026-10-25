@@ -201,6 +201,13 @@ expect: **`0x00` is a read-only ID and `0x01` is Enable**, with mode in bits
 Doing this properly means a v4l2-flash driver strobed from the sensor, which is
 how Windows drives it. Patches welcome.
 
+In the meantime the relay exposes a root-only control socket
+(`/run/hm1092/control`, `relay.control`): a consumer can send the face box to
+meter on, ask for an unlit prewarm, or set a per-frame emitter pattern for
+liveness and lit-minus-dark imaging. Every frame it publishes carries a 16-byte
+tag in row 0 saying whether it was lit, dark or mixed; the format is in the
+relay's docstring, and the timing limits in `docs/IR-EMITTER-BRIEF.md`.
+
 ### The module is mounted upside down
 
 On the X9-14, both the IR and RGB modules are physically inverted, and the ACPI

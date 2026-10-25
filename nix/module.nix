@@ -139,6 +139,48 @@ in
           consumer in a loop.
         '';
       };
+
+      control = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Open the root-only control socket at /run/hm1092/control. Through it
+          the face verifier can send a face box to meter on, ask for an unlit
+          prewarm before a consumer arrives, and set a per-frame emitter
+          pattern. Nothing on it can put a frame on the sink. Every published
+          frame carries a 16-byte tag in row 0 (see the relay's docstring)
+          saying whether it was lit, dark or mixed.
+        '';
+      };
+
+      lingerMs = mkOption {
+        type = types.ints.unsigned;
+        default = 0;
+        description = ''
+          Keep the sensor streaming, unlit, this long after the last consumer
+          leaves, so a retry skips sensor power-up and stream-on. The emitter
+          goes dark the moment the consumer leaves either way.
+        '';
+      };
+
+      prewarmMaxMs = mkOption {
+        type = types.ints.unsigned;
+        default = 3000;
+        description = "Longest unlit prewarm a control message may ask for.";
+      };
+
+      analogueGain = mkOption {
+        type = types.nullOr (types.ints.between 0 240);
+        default = null;
+        example = 64;
+        description = ''
+          Sensor analogue gain, set once when the relay starts (the driver
+          default is 32). A lit face at laptop distance reads about 100 of
+          1023 raw counts at the default, so the 8-bit stretch does the work;
+          more analogue gain puts that range into the sensor instead. Does not
+          touch the emitter. null leaves the driver default.
+        '';
+      };
     };
 
     illuminator = mkOption {
@@ -254,7 +296,7 @@ in
               exit 1
             fi
 
-            HM1092_NODE=""; HM1092_I2C_BUS=""
+            HM1092_NODE=""; HM1092_I2C_BUS=""; HM1092_SUBDEV=""
             eval "$conf"
 
             if [ -z "$HM1092_NODE" ]; then
@@ -284,7 +326,12 @@ in
               --max-illumination-ms ${toString cfg.relay.maxIlluminationMs} \
               --duty-window-s ${toString cfg.relay.dutyWindowSeconds} \
               --duty-fraction ${toString cfg.relay.dutyFraction} \
-              ${lib.optionalString cfg.relay.rotate180 "--rotate180"}
+              ${lib.optionalString cfg.relay.rotate180 "--rotate180"} \
+              ${lib.optionalString cfg.relay.control "--control /run/hm1092/control"} \
+              --linger-ms ${toString cfg.relay.lingerMs} \
+              --prewarm-max-ms ${toString cfg.relay.prewarmMaxMs} \
+              ${lib.optionalString (cfg.relay.analogueGain != null)
+                ''--subdev "$HM1092_SUBDEV" --analogue-gain ${toString cfg.relay.analogueGain}''}
           '';
         };
     };

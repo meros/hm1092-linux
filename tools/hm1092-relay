@@ -51,11 +51,14 @@ for the caps that bound exposure even when this loop is wrong.
 """
 
 import argparse
+import fcntl
 import os
 import select
 import signal
 import socket
+import struct
 import sys
+import time
 
 import numpy as np
 from linuxpy.video.device import BufferType, Device, VideoCapture, get_raw_format
@@ -107,79 +110,360 @@ def as_u16(buf, w, h, stride):
     return raw.reshape(h, row_samples)[:, :w]
 
 
-def to_gray8(buf, w, h, stride, scale, rotate180):
-    """SGRBG10 as delivered by the IPU: one 16-bit little-endian sample per
-    pixel holding a 10-bit value. Mono sensor, so the Bayer label is nominal
-    and no demosaic is wanted — dropping to 8 bits is the whole conversion.
-
-    `scale` maps the sensor's used range onto 0-255. A plain >>2 wastes most of
-    the range: torch-lit frames sit around a mean of 280 of 1023, so a fixed
-    shift yields a dim image and dlib's detector suffers for no reason."""
-    raw = as_u16(buf, w, h, stride)
-    if rotate180:
-        raw = raw[::-1, ::-1]
-    if scale is None:
-        return (raw >> 2).astype(np.uint8)
-    return np.clip(raw.astype(np.float32) * scale, 0, 255).astype(np.uint8)
-
-
 # 10-bit samples in a 16-bit container: the value a saturated pixel reports.
 SENSOR_MAX = 1023
 
+# Where the scale is measured when nothing better is known: the lower centre
+# of the PUBLISHED frame, as (x0, y0, x1, y1) fractions. At laptop distance the
+# face sits there -- measured over 110 frames on this machine, every face box
+# fell inside x 0.29-0.88, y 0.40-0.84 -- and a window or a lamp behind the
+# user usually does not. Metering the whole frame is what let a bright window
+# set the scale and publish a lit face at 27-47 of 255.
+DEFAULT_ROI = (0.20, 0.25, 0.80, 1.00)
 
-def compute_scale(raw_u16, target_p99=235.0):
-    """Autoscale from the 99th percentile of the UNSATURATED samples.
+# Output levels the metering aims for. The ROI target is on its 80th
+# percentile, which over the same 110 frames put the face mean at a median of
+# 115 (p5-p95 85-129); the face target is the face mean itself, with its 99th
+# percentile kept under FACE_CEILING so skin highlights do not clip.
+ROI_TARGET_P80 = 120.0
+FACE_TARGET_MEAN = 115.0
+FACE_CEILING = 245.0
 
-    The percentile is there so a few hot pixels cannot crush the image, and
-    for hot pixels one percent of headroom is plenty. A saturated *region* is
-    a different animal: a window in frame, or a specular return off something
-    close, pins more than a percent of the frame at the sensor ceiling. The
-    percentile then reports the ceiling, the scale collapses to
-    ceiling/target, and everything that is not saturated -- which includes
-    the face -- is squeezed into the bottom eighth of the output range.
+# Never darker than the plain 10->8 bit shift, and never more than a 4x
+# stretch: beyond that, adjacent sensor codes land four output levels apart
+# and the stretch manufactures banding rather than detail. Raise the sensor's
+# analogue gain instead (--analogue-gain).
+SCALE_MIN = 0.25
+SCALE_MAX = 4.0
 
-    Seen once on this hardware: a whole 86-frame burst at mean 31 with the
-    output maximum sitting exactly on the 99th percentile, which is the
-    arithmetic signature of at least one percent of the frame being pinned.
-    The emitter was lit and the subject was properly exposed in the raw data
-    the entire time; only the mapping to 8 bits was wrong. Downstream that
-    reads as a darkness fault, so a user gets told it is too dark to see on a
-    camera carrying its own illuminator.
+# Largest change of scale per update once the burst has settled. Rescaling is
+# visible as pumping, and a detector that just found a face should not have
+# the face's brightness jump under it.
+STEP_MAX = 1.5
 
-    Excluding the pinned samples costs one comparison over the frame and
-    changes nothing in the ordinary case, where there are none.
+# Every Nth pixel in each direction is enough for a percentile, and a quarter
+# of the work keeps a per-frame update well under a millisecond.
+METER_STRIDE = 2
+
+
+def region(img, box):
+    """`img` cropped to `box`, a (x0, y0, x1, y1) fraction of its size.
+    Never empty: a degenerate box still yields one pixel."""
+    h, w = img.shape[:2]
+    x0, y0, x1, y1 = box
+    c0, r0 = int(x0 * w), int(y0 * h)
+    c1, r1 = max(int(x1 * w), c0 + 1), max(int(y1 * h), r0 + 1)
+    return img[r0:r1, c0:c1]
+
+
+def unsaturated(samples):
+    """Samples below the sensor ceiling.
+
+    A saturated *region* -- a window in frame, or a specular return off
+    something close -- pins many samples at the ceiling, and a percentile taken
+    over them reports the ceiling instead of the scene. Seen on this hardware: a
+    whole 86-frame burst at mean 31 with the output maximum sitting exactly on
+    the 99th percentile. If almost everything is pinned there is no scene left
+    to protect, so fall back to all samples rather than a handful of
+    stragglers."""
+    flat = samples.ravel()
+    usable = flat[flat < SENSOR_MAX]
+    if usable.size < flat.size // 100:
+        usable = flat
+    return usable
+
+
+def clamp_scale(scale):
+    return min(max(scale, SCALE_MIN), SCALE_MAX)
+
+
+def compute_scale(pub_u16, face=None, roi=DEFAULT_ROI):
+    """The 10->8 bit scale for one frame, metered on the face.
+
+    `pub_u16` is the raw frame in PUBLISHED orientation (already rotated), so
+    `face` and `roi` are in the coordinates a consumer sees. `face` is the
+    optional hint a consumer sends over the control socket; without it the
+    lower-centre ROI stands in for where a face is.
+
+    Returns None when there is nothing to meter (an all-black frame), so the
+    caller keeps whatever scale it had.
     """
-    usable = raw_u16[raw_u16 < SENSOR_MAX]
-    # Genuinely saturated everywhere: there is no unsaturated scene left to
-    # protect, so fall back rather than scale from a handful of stragglers.
-    if usable.size < raw_u16.size // 100:
-        usable = raw_u16
-    p99 = float(np.percentile(usable, 99))
-    if p99 < 1.0:
+    if face is not None:
+        s = unsaturated(region(pub_u16, face)[::METER_STRIDE, ::METER_STRIDE])
+        mean = float(s.mean()) if s.size else 0.0
+        if mean >= 1.0:
+            p99 = float(np.percentile(s, 99))
+            return clamp_scale(min(FACE_TARGET_MEAN / mean, FACE_CEILING / max(p99, 1.0)))
+    s = unsaturated(region(pub_u16, roi)[::METER_STRIDE, ::METER_STRIDE])
+    p80 = float(np.percentile(s, 80))
+    if p80 < 1.0:
         return None
-    return target_p99 / p99
+    return clamp_scale(ROI_TARGET_P80 / p80)
 
 
-def scale_due(frames):
+def smooth_scale(prev, cand):
+    """Follow `cand` from `prev`, at most STEP_MAX per update."""
+    if prev is None:
+        return cand
+    ratio = min(max(cand / prev, 1.0 / STEP_MAX), STEP_MAX)
+    return clamp_scale(prev * ratio)
+
+
+def scale_due(frames, hinted=False):
     """When to recompute the autoscale.
 
-    Not on frame 0. The torch has just been told to light and the sensor's
-    exposure loop has not settled, so frame 0 is dark; scaling from it derives
-    a large multiplier that then blows out the next 30 frames, and the whole
-    burst comes back either dark or clipped. That is a real failure mode, not
-    a theoretical one: it produced a 15-frame attempt whose best match
-    distance was 0.48 while the very next attempt, against a warm sensor,
-    matched on frame 0 at 0.30.
+    Not on frames 0-2. The torch has just been told to light and the sensor
+    has just been streamed on, so the opening frames can be dark; scaling from
+    them derives a large multiplier that then blows out the next 30 frames, and
+    the whole burst comes back either dark or clipped. That is a real failure
+    mode, not a theoretical one: it produced a 15-frame attempt whose best
+    match distance was 0.48 while the very next attempt, against a warm sensor,
+    matched on frame 0 at 0.30. Those frames are published with the scale the
+    previous burst settled on, which is why they are usable at all.
 
-    So: skip the first few frames entirely, track every frame while the
-    exposure loop settles, then drop to a slow cadence because per-frame
-    rescaling pumps the image visibly.
+    So: skip the first few frames, track every frame while the exposure
+    settles, then drop to a slow cadence because per-frame rescaling pumps the
+    image visibly. With a fresh face hint the cadence is faster, because the
+    hint is the measurement that matters and the face is what moves.
     """
     if frames < 3:
         return False
     if frames < 13:
         return True
-    return frames % 30 == 0
+    return frames % (5 if hinted else 30) == 0
+
+
+# The control socket: an optional, root-only datagram channel through which
+# the face verifier tells the relay where the face is and when a consumer is
+# about to arrive. See parse_control for the message format. Nothing on it can
+# put a frame on the sink; the worst a writer can do is meter badly or keep
+# the sensor streaming unlit, which is why it is a plain 0600 socket and not
+# part of the trust model above.
+FACE_HINT_TTL_S = 1.5
+FACE_MIN_AREA = 0.002
+
+
+def parse_control(msg, prewarm_max_s):
+    """One control datagram -> ("face", box) | ("prewarm", seconds) |
+    ("pattern", (id, block_frames, bits)) | None.
+
+      face X0 Y0 X1 Y1   face box as fractions (0-1) of the published frame
+      prewarm MS         start the sensor unlit, for at most MS milliseconds
+      pattern ID B BITS  play BITS ('0'/'1', at most 256) as the LED state,
+                         one bit per block of B (2-8) frames; ID (1-65535)
+                         comes back in each frame's tag
+
+    Anything malformed or out of range is dropped, not clamped: a hint that
+    needs repairing is not a measurement worth trusting."""
+    try:
+        parts = msg.decode("ascii").split()
+    except (UnicodeDecodeError, AttributeError):
+        return None
+    if len(parts) == 5 and parts[0] == "face":
+        try:
+            x0, y0, x1, y1 = (float(v) for v in parts[1:])
+        except ValueError:
+            return None
+        if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+            return None
+        if (x1 - x0) * (y1 - y0) < FACE_MIN_AREA:
+            return None
+        return ("face", (x0, y0, x1, y1))
+    if parts and parts[0] == "pattern":
+        p = parse_pattern(parts)
+        return None if p is None else ("pattern", p)
+    if len(parts) == 2 and parts[0] == "prewarm":
+        try:
+            ms = int(parts[1])
+        except ValueError:
+            return None
+        if ms <= 0:
+            return None
+        return ("prewarm", min(ms / 1000.0, prewarm_max_s))
+    return None
+
+
+# VIDIOC_S_CTRL = _IOWR('V', 28, struct v4l2_control), and the sensor's
+# analogue gain control. Set once at start on the sensor subdev; the driver
+# keeps it in its control handler and rewrites it on every stream-on.
+VIDIOC_S_CTRL = 0xC008561C
+V4L2_CID_ANALOGUE_GAIN = 0x009E0903
+
+
+def set_ctrl(path, cid, value):
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        fcntl.ioctl(fd, VIDIOC_S_CTRL, struct.pack("<Ii", cid, value))
+    finally:
+        os.close(fd)
+
+
+# ---- per-frame emitter schedule and the frame tag ----------------------------
+#
+# A consumer can ask for the LED to follow a schedule it chose (`pattern` on
+# the control socket): one bit per block of frames, lit or dark. faced uses a
+# random one per attempt, for two things. A replayed or injected video cannot
+# follow a schedule it does not know, so the face region brightening and
+# dimming on cue is evidence of a live scene lit by THIS emitter. And a dark
+# frame next to a lit one gives lit-minus-dark, which cancels everything the
+# emitter did not light: the window, the sun, a lamp.
+#
+# Rolling shutter decides what a schedule can promise. In the 1296x736 mode a
+# line is 1/(30 fps * 798 lines) = 41.8 us, so the 736 rows read out over
+# 30.7 ms, and the default exposure is 741 lines = 31.0 ms. Frame k integrates
+# over [SOF_k - 31.0 ms, SOF_k + 30.7 ms]: 61.7 ms, longer than the 33.3 ms
+# frame period, so consecutive frames always overlap in time and no frame can
+# be cleanly lit when its neighbour is cleanly dark. What does work: switch the
+# LED as soon as frame n has been dequeued (just after its last row is read).
+# Frame n+1 has been integrating for ~28 ms by then and is MIXED; frame n+2
+# starts integrating 2P - R - E = 4.95 ms after frame n's last row, so if the
+# switch lands within that margin, n+2 and later are pure. Hence blocks of at
+# least two frames, one mixed and the rest pure, and every frame carries a tag
+# saying which it is. If the dequeue was late (the frame sat in the queue, or
+# a frame was dropped) the margin is not trusted and n+2 is MIXED as well.
+#
+# The tag sits in the first TAG_LEN pixels of row 0 of every published frame.
+# Only this process can write the sink (see the trust model), so the tag is
+# exactly as trustworthy as the pixels around it. Layout, little-endian:
+#
+#   0-3   b"HMTG"
+#   4     version (1)
+#   5     state: 0 unlit, 1 lit, 2 mixed
+#   6-7   pattern id (u16, 0 = no pattern)
+#   8-9   block index within the pattern (u16, 0xFFFF = none)
+#   10-13 frame counter since the source was opened (u32)
+#   14-15 the 10->8 bit scale, x256 (u16), so raw ~= pixel * 256 / this
+
+TAG_MAGIC = b"HMTG"
+TAG_VERSION = 1
+TAG_LEN = 16
+UNLIT, LIT, MIXED = 0, 1, 2
+NO_BLOCK = 0xFFFF
+
+# How far a dequeue may lag the earliest one seen this burst before the 4.95 ms
+# margin above is no longer trusted.
+LATE_MARGIN_S = 0.003
+
+PATTERN_MAX_BITS = 256
+
+
+def encode_tag(state, seq, scale, pattern_id=0, block=NO_BLOCK):
+    s256 = 0 if scale is None else min(int(round(scale * 256)), 0xFFFF)
+    return (TAG_MAGIC + struct.pack("<BBHHIH", TAG_VERSION, state,
+                                    pattern_id & 0xFFFF, block & 0xFFFF,
+                                    seq & 0xFFFFFFFF, s256))
+
+
+def decode_tag(row0):
+    """The tag from the first TAG_LEN bytes of row 0, or None."""
+    b = bytes(row0[:TAG_LEN])
+    if len(b) < TAG_LEN or b[:4] != TAG_MAGIC:
+        return None
+    version, state, pid, block, seq, s256 = struct.unpack("<BBHHIH", b[4:])
+    if version != TAG_VERSION:
+        return None
+    return {"state": state, "pattern_id": pid, "block": block, "seq": seq,
+            "scale": s256 / 256.0}
+
+
+class Schedule:
+    """Which state the LED should be in, and what each frame saw.
+
+    Pure bookkeeping: the caller does the i2c write when `advance` says to,
+    then reports it with `switched`. Keyed on V4L2 sequence numbers, so a
+    dropped frame cannot shift the tags of the frames after it.
+    """
+
+    def __init__(self):
+        self.reset(lit=True)
+
+    def reset(self, lit):
+        self.bits = None
+        self.pattern_id = 0
+        self.block_frames = 2
+        self.pos = 0
+        self.in_block = 0
+        self.want_lit = lit
+        # (first sequence, state, block); the last entry whose first sequence
+        # is <= a frame's sequence describes that frame.
+        self.timeline = [(0, LIT if lit else UNLIT, NO_BLOCK)]
+
+    def load(self, pattern_id, block_frames, bits):
+        """Start a pattern at the next block boundary (the next dequeue)."""
+        self.bits = bits
+        self.pattern_id = pattern_id
+        self.block_frames = block_frames
+        self.pos = -1
+        self.in_block = block_frames - 1
+
+    @property
+    def active(self):
+        return self.bits is not None
+
+    def tag(self, seq):
+        state, block = LIT, NO_BLOCK
+        for first, st, blk in self.timeline:
+            if first <= seq:
+                state, block = st, blk
+            else:
+                break
+        return state, block
+
+    def advance(self):
+        """Call once per dequeued frame. Returns the state the LED should
+        switch to now, or None to leave it."""
+        if self.bits is None:
+            return None
+        self.in_block += 1
+        if self.in_block < self.block_frames:
+            return None
+        self.in_block = 0
+        self.pos += 1
+        if self.pos >= len(self.bits):
+            # Pattern over: back to steady lit, and stop tagging blocks.
+            self.bits = None
+            self.pattern_id = 0
+            self.pos = NO_BLOCK
+            return True
+        return self.bits[self.pos]
+
+    def switched(self, last_seq, lit, late, changed):
+        """Record a block boundary decided at the dequeue of `last_seq`.
+
+        `changed` is False when the new block has the same state as the last,
+        in which case nothing is mixed and only the block index moves."""
+        self.want_lit = lit
+        st = LIT if lit else UNLIT
+        blk = self.pos if self.bits is not None else NO_BLOCK
+        if not changed:
+            self.timeline.append((last_seq + 1, st, blk))
+        else:
+            pure = last_seq + (3 if late else 2)
+            self.timeline.append((last_seq + 1, MIXED, blk))
+            self.timeline.append((pure, st, blk))
+        # Only the tail can still describe a frame not yet published.
+        if len(self.timeline) > 16:
+            self.timeline = self.timeline[-16:]
+
+
+def parse_pattern(parts):
+    """`pattern ID BLOCK BITS` -> (id, block_frames, [bool]) or None."""
+    if len(parts) != 4 or parts[0] != "pattern":
+        return None
+    try:
+        pid, block = int(parts[1]), int(parts[2])
+    except ValueError:
+        return None
+    bits = parts[3]
+    if not (1 <= pid <= 0xFFFF and 2 <= block <= 8):
+        return None
+    if not (1 <= len(bits) <= PATTERN_MAX_BITS) or set(bits) - {"0", "1"}:
+        return None
+    return pid, block, [c == "1" for c in bits]
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 def main():
@@ -210,10 +494,28 @@ def main():
                          "the module is mounted inverted, which the ThinkPad "
                          "X9-14's is; dlib's face detector is not rotation "
                          "invariant, so an upside-down frame finds no face")
+    ap.add_argument("--control", default=None,
+                    help="path of the root-only control socket (face hints, "
+                         "prewarm, emitter patterns); off when not given")
+    ap.add_argument("--linger-ms", type=int, default=0,
+                    help="keep the sensor streaming, UNLIT, this long after "
+                         "the last consumer leaves, so a retry skips sensor "
+                         "power-up. The emitter goes dark immediately")
+    ap.add_argument("--prewarm-max-ms", type=int, default=3000,
+                    help="longest unlit prewarm a control message may ask for")
+    ap.add_argument("--subdev", default=None,
+                    help="the sensor's v4l-subdev node, for --analogue-gain")
+    ap.add_argument("--analogue-gain", type=int, default=None,
+                    help="sensor analogue gain to set once at start (driver "
+                         "range 0-240, default 32)")
+    ap.add_argument("--no-tag", action="store_true",
+                    help="do not write the frame tag into row 0")
     args = ap.parse_args()
 
     if not 0 <= args.torch <= TORCH_MAX:
         ap.error(f"--torch {args.torch} outside 0-{TORCH_MAX}")
+    if args.analogue_gain is not None and not 0 <= args.analogue_gain <= 240:
+        ap.error(f"--analogue-gain {args.analogue_gain} outside 0-240")
 
     w, h = args.width, args.height
     lamp = Illuminator(args.i2c_bus, args.i2c_addr, args.torch,
@@ -221,6 +523,16 @@ def main():
                        duty_window_s=args.duty_window_s,
                        duty_fraction=args.duty_fraction,
                        log=log)
+
+    if args.analogue_gain is not None:
+        if args.subdev:
+            try:
+                set_ctrl(args.subdev, V4L2_CID_ANALOGUE_GAIN, args.analogue_gain)
+                log(f"analogue gain {args.analogue_gain} on {args.subdev}")
+            except OSError as e:
+                log(f"cannot set analogue gain on {args.subdev}: {e}")
+        else:
+            log("--analogue-gain given without --subdev, ignored")
 
     # Signals arrive on a pipe so they can be selected on alongside the
     # devices. A handler that only flips a flag is useless if the process is
@@ -246,6 +558,23 @@ def main():
     sink.set_format(BufferType.VIDEO_OUTPUT, w, h, "GREY")
     sink.subscribe_event(V4L2_EVENT_PRI_CLIENT_USAGE)
 
+    # Root-only, and optional. Nothing that arrives here can put a frame on
+    # the sink; see parse_control.
+    ctl = None
+    if args.control:
+        try:
+            os.unlink(args.control)
+        except FileNotFoundError:
+            pass
+        ctl = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC)
+        old = os.umask(0o177)
+        try:
+            ctl.bind(args.control)
+        finally:
+            os.umask(old)
+        os.chmod(args.control, 0o600)
+        ctl.setblocking(False)
+
     black = b"\x00" * (w * h)
     # Prime the node with one black frame. v4l2loopback only advertises
     # CAPTURE once a producer has written something, and with
@@ -264,9 +593,24 @@ def main():
     cap = None
     stream = None
     stride = w * 2
+    # The scale in use, and the one the last burst settled on. A burst starts
+    # from the last one, so its opening frames -- which must not be metered,
+    # see scale_due -- are still published at a sensible brightness.
     scale = None
+    last_scale = None
+    meter_pending = False
     frames = 0
     empty_ticks = 0
+    # Publishing to consumers, as opposed to streaming unlit for a prewarm or
+    # a linger, whose frames are read and dropped.
+    serving = False
+    keep_until = 0.0
+    face_hint = None
+    face_hint_at = 0.0
+    sched = Schedule()
+    last_seq = -1
+    last_drv_seq = None
+    min_lag = None
 
     def drain_events():
         nonlocal consumers
@@ -285,6 +629,33 @@ def main():
         except BlockingIOError:
             pass
 
+    def drain_control():
+        nonlocal keep_until, face_hint, face_hint_at
+        if ctl is None:
+            return
+        while True:
+            try:
+                msg = ctl.recv(1024)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            cmd = parse_control(msg, args.prewarm_max_ms / 1000.0)
+            if cmd is None:
+                continue
+            kind, val = cmd
+            t = boottime()
+            if kind == "face":
+                if serving:
+                    face_hint, face_hint_at = val, t
+            elif kind == "prewarm":
+                keep_until = max(keep_until, t + val)
+            elif kind == "pattern":
+                # Needs a lit burst to modulate; a pattern for nobody is
+                # dropped rather than queued for whoever attaches next.
+                if serving and not args.no_torch and lamp.on:
+                    sched.load(*val)
+
     def open_source():
         d = Device(args.source)
         d.open()
@@ -297,6 +668,18 @@ def main():
         c.open()
         return d, c, iter(c), raw_fmt.fmt.pix.bytesperline
 
+    def stop_serving():
+        """Torch first, then one black frame, and forget per-burst state."""
+        nonlocal serving, face_hint
+        lamp.set(False)
+        serving = False
+        face_hint = None
+        sched.reset(lit=False)
+        try:
+            sink.write(black)
+        except Exception:  # noqa: BLE001
+            pass
+
     def close_source(reason):
         """The single teardown path. Torch first, always.
 
@@ -304,7 +687,8 @@ def main():
         leaves it lit, whereas closing V4L2 handles can block. Doing it in the
         other order means a hung close leaves the LED on.
         """
-        nonlocal dev, cap, stream, scale, frames, empty_ticks
+        nonlocal dev, cap, stream, scale, frames, empty_ticks, serving
+        nonlocal keep_until, face_hint, last_seq, last_drv_seq, min_lag
         lamp.set(False)
         for obj in (cap, dev):
             if obj is not None:
@@ -316,68 +700,107 @@ def main():
         scale = None
         frames = 0
         empty_ticks = 0
+        serving = False
+        keep_until = 0.0
+        face_hint = None
+        last_seq = -1
+        last_drv_seq = None
+        min_lag = None
         if reason:
             log(reason)
+
+    def start_serving():
+        """A consumer arrived: light, open if needed, start a burst.
+        Returns False if the burst cannot start."""
+        nonlocal dev, cap, stream, stride, serving, scale, frames, min_lag
+        nonlocal meter_pending
+        if not args.no_torch and not lamp.assert_on():
+            return False
+        if dev is None:
+            try:
+                dev, cap, stream, stride = open_source()
+                log(f"source stride {stride} bytes ({w} px/line)")
+            except Exception as e:  # noqa: BLE001 - report and back off
+                close_source(f"cannot open {args.source}: {e}")
+                return False
+            # The LED was lit before stream-on: every frame is lit.
+            sched.reset(lit=True)
+        else:
+            # Already streaming unlit: the frame in flight is half lit.
+            sched.reset(lit=False)
+            sched.switched(last_seq, True, late=True, changed=True)
+        serving = True
+        scale = last_scale
+        meter_pending = False
+        frames = 0
+        min_lag = None
+        log("streaming")
+        return True
 
     try:
         while not stop:
             if drain_events():
                 log(f"consumers: {consumers}")
+            drain_control()
+            now_bt = boottime()
 
-            if consumers > 0 and dev is None:
-                if not args.no_torch and not lamp.assert_on():
-                    # Budget exhausted. Publish black and wait it out rather
-                    # than streaming useless dark frames at a consumer.
-                    log("emitter unavailable, holding dark")
+            if consumers > 0 and not serving:
+                if not start_serving():
+                    # Budget exhausted, or the source would not open. Publish
+                    # black and wait rather than stream useless dark frames.
+                    if dev is not None:
+                        close_source("emitter unavailable, holding dark")
                     select.select([sink, wake_r], [], [], TICK_S)
                     drain_wakeups()
                     continue
-                try:
-                    dev, cap, stream, stride = open_source()
-                    log(f"source stride {stride} bytes ({w} px/line)")
-                    log("streaming")
-                except Exception as e:  # noqa: BLE001 - report and back off
-                    close_source(f"cannot open {args.source}: {e}")
-                    select.select([sink, wake_r], [], [], 1.0)
-                    drain_wakeups()
-                    continue
 
-            if consumers == 0 and dev is not None:
-                close_source("idle")
-                # One black frame so a consumer that raced the teardown sees
-                # darkness rather than the last lit frame of a face.
-                try:
-                    sink.write(black)
-                except Exception:  # noqa: BLE001
-                    pass
+            if consumers == 0 and serving:
+                stop_serving()
+                if args.linger_ms > 0:
+                    keep_until = max(keep_until, now_bt + args.linger_ms / 1000.0)
+
+            if not serving:
+                if dev is None and now_bt < keep_until:
+                    try:
+                        dev, cap, stream, stride = open_source()
+                        log("prewarm: streaming unlit")
+                    except Exception as e:  # noqa: BLE001
+                        close_source(f"cannot open {args.source}: {e}")
+                elif dev is not None and now_bt >= keep_until:
+                    close_source("idle")
 
             if dev is None:
                 # Block on the sink's event fd rather than polling. A consumer
                 # attaching wakes this immediately, which is one less source
                 # of latency between presence and the first lit frame.
-                select.select([sink, wake_r], [], [sink], None if not stop else 0)
+                rd = [sink, wake_r] + ([ctl] if ctl is not None else [])
+                select.select(rd, [], [sink], None if not stop else 0)
                 drain_wakeups()
                 continue
 
-            # Caps are checked every pass; the registers are re-asserted on a
-            # slower cadence. The part can be reset without telling us and the
-            # symptom is silent: frames keep arriving, just dark. Re-asserting
-            # every frame would put 30 i2c writes/s on the bus for nothing.
-            if not args.no_torch and frames and frames % 30 == 0:
-                lamp.assert_on()
-            if not args.no_torch and not lamp.tick():
-                close_source("emitter cap reached, dropping source")
-                try:
-                    sink.write(black)
-                except Exception:  # noqa: BLE001
-                    pass
-                continue
+            if serving and not args.no_torch:
+                # Caps are checked every pass; the registers are re-asserted on
+                # a slower cadence. The part can be reset without telling us
+                # and the symptom is silent: frames keep arriving, just dark.
+                # assert_on keeps a schedule's dark block dark.
+                if frames and frames % 30 == 0:
+                    lamp.assert_on()
+                if not lamp.tick():
+                    close_source("emitter cap reached, dropping source")
+                    try:
+                        sink.write(black)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
 
-            r, _, _ = select.select([dev, wake_r], [], [], TICK_S)
+            rd = [dev, wake_r] + ([ctl] if ctl is not None else [])
+            r, _, _ = select.select(rd, [], [], TICK_S)
             drain_wakeups()
             if stop:
                 break
             if not r or dev not in r:
+                if ctl is not None and ctl in r:
+                    continue
                 empty_ticks += 1
                 if empty_ticks >= STALL_TICKS:
                     close_source(f"source stalled ({STALL_TICKS} empty ticks), "
@@ -394,21 +817,80 @@ def main():
                 close_source(f"source read failed: {e}, rebuilding")
                 continue
 
+            # The schedule counts dequeues itself rather than trusting the
+            # driver's sequence field, which not every capture driver fills.
+            # A dropped frame then makes the counter run one behind, and the
+            # error is always toward calling a pure frame mixed, never the
+            # reverse. The driver's sequence, when it moves, only flags gaps.
+            seq = last_seq + 1
+            drv_seq = int(frame.frame_nb)
+            gap = last_drv_seq is not None and drv_seq > last_drv_seq + 1
+            last_drv_seq = drv_seq
+            if not serving:
+                # Prewarm or linger: keep the sensor running, publish nothing.
+                last_seq = seq
+                continue
+
+            # The schedule acts FIRST, before any conversion work: the margin
+            # for a clean switch is 4.95 ms after the frame's last row.
+            lag = time.clock_gettime(time.CLOCK_MONOTONIC) - float(frame.timestamp)
+            min_lag = lag if min_lag is None else min(min_lag, lag)
+            want = sched.advance()
+            if want is not None:
+                changed = want != sched.want_lit
+                if changed and not args.no_torch:
+                    lamp.gate(want)
+                sched.switched(seq, want, late=gap or lag - min_lag > LATE_MARGIN_S,
+                               changed=changed)
+            last_seq = seq
+            state, block = sched.tag(seq)
+
             buf = bytes(frame)
             if len(buf) < stride * h:
                 continue
-            if not args.fixed_scale and scale_due(frames):
-                scale = compute_scale(as_u16(buf, w, h, stride))
-            # Until the first autoscale lands, publish with the plain shift
-            # rather than a scale derived from an unsettled frame.
-            sink.write(to_gray8(buf, w, h, stride,
-                                None if args.fixed_scale else scale,
-                                args.rotate180))
+            raw = as_u16(buf, w, h, stride)
+            pub = raw[::-1, ::-1] if args.rotate180 else raw
+
+            if face_hint is not None and boottime() - face_hint_at > FACE_HINT_TTL_S:
+                face_hint = None
+            if not args.fixed_scale and scale_due(frames, face_hint is not None):
+                meter_pending = True
+            # Only a pure lit frame says anything about how the emitter lights
+            # the face; dark and mixed frames are published at the lit scale.
+            if meter_pending and state == LIT:
+                meter_pending = False
+                cand = compute_scale(pub, face=face_hint)
+                if cand is not None:
+                    scale = cand if (scale is None or frames < 13) else smooth_scale(scale, cand)
+                    last_scale = scale
+
+            # SGRBG10 from the IPU is one 16-bit sample per pixel holding a
+            # 10-bit value; the sensor is mono, so the Bayer label is nominal
+            # and dropping to 8 bits is the whole conversion. The plain >>2 is
+            # only the fallback before any scale exists: it wastes most of the
+            # range and leaves a lit face dim.
+            if args.fixed_scale or scale is None:
+                out = (pub >> 2).astype(np.uint8)
+            else:
+                out = np.clip(pub.astype(np.float32) * scale, 0, 255).astype(np.uint8)
+            if not args.no_tag:
+                out = np.ascontiguousarray(out)
+                out[0, :TAG_LEN] = np.frombuffer(
+                    encode_tag(state, seq, scale if not args.fixed_scale else 0.25,
+                               sched.pattern_id if block != NO_BLOCK else 0, block),
+                    dtype=np.uint8)
+            sink.write(out.tobytes())
             frames += 1
     finally:
         sd_notify("STOPPING=1")
         close_source(None)
         lamp.close()
+        if ctl is not None:
+            try:
+                ctl.close()
+                os.unlink(args.control)
+            except OSError:
+                pass
         try:
             sink.unsubscribe_event(V4L2_EVENT_PRI_CLIENT_USAGE)
         except Exception:  # noqa: BLE001

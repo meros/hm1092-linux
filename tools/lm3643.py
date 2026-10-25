@@ -98,6 +98,9 @@ class Illuminator:
         # (start, end) of completed bursts inside the rolling window.
         self._history = []
         self._blocked_until = None
+        # True while a per-frame schedule holds the LED dark inside a burst.
+        # See gate().
+        self._gated_off = False
 
     # -- i2c ---------------------------------------------------------------
 
@@ -172,7 +175,8 @@ class Illuminator:
             return False
         self._write(REG_TORCH_LED1, self.brightness)
         self._write(REG_TORCH_LED2, self.brightness)
-        self._write(REG_ENABLE, ENABLE_TORCH_BOTH)
+        # A re-assert must not relight a frame the schedule wants dark.
+        self._write(REG_ENABLE, ENABLE_STANDBY if self._gated_off else ENABLE_TORCH_BOTH)
         if not self.on:
             self.on = True
             self._burst_start = t
@@ -182,6 +186,7 @@ class Illuminator:
     def set(self, on):
         if on:
             return self.assert_on()
+        self._gated_off = False
         if self._fd is None and not self.on:
             return False
         # Write standby even when we think it is already off. This is the
@@ -197,6 +202,29 @@ class Illuminator:
                 self.on = False
                 self._log("illuminator off")
         return False
+
+    def gate(self, lit):
+        """Switch the LED on or off INSIDE a burst, for a per-frame schedule.
+
+        Only ever writes the Enable register, and only the two values this
+        file already uses: standby, or torch at the brightness the burst was
+        started with. It cannot start a burst, cannot raise the brightness,
+        and leaves the budget alone: the whole burst keeps counting as lit,
+        dark frames included. So a schedule can only lower the real duty
+        below what the caps already allow, never raise it.
+
+        Returns False, and writes nothing, when no burst is active.
+        """
+        if not self.on:
+            return False
+        self._gated_off = not lit
+        self._write(REG_ENABLE, ENABLE_TORCH_BOTH if lit else ENABLE_STANDBY)
+        return True
+
+    @property
+    def lit(self):
+        """Whether the LED is meant to be emitting right now."""
+        return self.on and not self._gated_off
 
     def tick(self):
         """Call often while streaming. Enforces the caps the caller forgot.

@@ -133,6 +133,39 @@ This is the interesting part and the least understood. Candidate leads:
 If strobe turns out not to be wired, continuous torch gated on streaming is an
 acceptable fallback — but say so explicitly rather than leaving it implicit.
 
+### What the relay does without strobe (software schedule)
+
+Until strobe is confirmed, `hm1092-relay` switches the LED from userspace, per
+block of frames, on a schedule the consumer sends over the control socket
+(`pattern ID B BITS`), and tags every published frame lit, unlit or mixed.
+The numbers that decide what is possible, for the 1296x736 mode:
+
+| Quantity | Value |
+|---|---|
+| line time | 1 / (30 fps x 798 lines) = 41.8 us |
+| readout of 736 rows (R) | 30.7 ms |
+| default exposure, 741 lines (E) | 31.0 ms |
+| frame period (P) | 33.3 ms |
+| one frame's integration span, E + R | 61.7 ms |
+| margin after frame n's last row before frame n+2 starts integrating, 2P - R - E | 4.95 ms |
+| one Enable write on i2c-2 | about 0.1-0.5 ms (3 bytes; bus speed not measured) |
+
+The span is longer than the period, so no schedule can make two adjacent frames
+cleanly lit and cleanly dark: alternating every frame gives only mixed frames.
+Switching right after a dequeue makes the next frame mixed and the one after
+pure, provided the switch lands within the 4.95 ms margin. So the relay uses
+blocks of at least two frames (one mixed, the rest pure), and marks the second
+frame mixed too when a dequeue was late or a frame was dropped. That margin
+assumes the ISYS completes a buffer within a millisecond or two of the last
+row; it is not measured yet, and `verify_live.py --pattern` checks it.
+
+What strobe would add: with the sensor driving STROBE, the LED could pulse in
+flash mode for a short exposure inside each frame, which both rejects ambient
+light (a 3 ms exposure takes a tenth of the ambient a 31 ms one does) and makes
+alternate frames pure. Whether STROBE is wired is still open: the emitter's
+ACPI node is `TXNW3643:01` on i2c-2; read its `_CRS` (and the `INT3472` GPIO
+map) in a DSDT dump for a GpioIo/GpioInt beyond privacy and avdd.
+
 ## Testing
 
 ```console

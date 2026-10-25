@@ -93,6 +93,30 @@ try:
 except ValueError:
     check("rejects torch>127", True)
 
+print("a per-frame schedule can only lower the duty")
+CLOCK[0] = 1000.0
+lamp = mk(max_burst_s=8.0, duty_window_s=60.0, duty_fraction=0.5)
+check("gate refuses to start a burst", lamp.gate(True) is False and lamp.writes == [])
+lamp.assert_on()
+lamp.writes.clear()
+check("gate dark inside a burst", lamp.gate(False) and not lamp.lit)
+check("gate writes only Enable=standby", lamp.writes == [(lm3643.REG_ENABLE, lm3643.ENABLE_STANDBY)])
+lamp.writes.clear()
+lamp.assert_on()
+check("re-assert keeps a dark block dark",
+      (lm3643.REG_ENABLE, lm3643.ENABLE_STANDBY) in lamp.writes
+      and (lm3643.REG_ENABLE, lm3643.ENABLE_TORCH_BOTH) not in lamp.writes)
+check("re-assert keeps the burst brightness", (lm3643.REG_TORCH_LED1, lamp.brightness) in lamp.writes)
+lamp.writes.clear()
+lamp.gate(True)
+check("gate light writes only Enable=torch", lamp.writes == [(lm3643.REG_ENABLE, lm3643.ENABLE_TORCH_BOTH)])
+lamp.gate(False)
+adv(8.1)
+check("dark blocks still count against the burst cap", not lamp.tick() and not lamp.on)
+lamp.writes.clear()
+lamp.assert_on()
+check("a new burst starts lit, not gated", (lm3643.REG_ENABLE, lm3643.ENABLE_TORCH_BOTH) in lamp.writes and lamp.lit)
+
 print()
 print("FAILED: " + ", ".join(fails) if fails else "all emitter-safety checks passed")
 sys.exit(1 if fails else 0)

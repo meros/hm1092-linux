@@ -46,48 +46,77 @@ def check(name, ok):
         fails.append(name)
 
 
-def frame(scene, saturated_fraction=0.0, n=1000 * 700):
-    """A frame of `scene` raw counts with some fraction pinned at the ceiling."""
-    f = np.full(n, scene, dtype=np.uint16)
-    k = int(n * saturated_fraction)
-    if k:
-        f[:k] = relay.SENSOR_MAX
+def scene(face=None, bg=60, window=None, h=736, w=1296):
+    """A published-orientation raw frame: background `bg`, an optional face
+    box at `face` raw counts, and an optional window (right edge) at
+    `window` counts."""
+    f = np.full((h, w), bg, dtype=np.uint16)
+    if window is not None:
+        f[int(0.25 * h):int(0.85 * h), int(0.82 * w):] = window
+    if face is not None:
+        f[int(0.45 * h):int(0.80 * h), int(0.45 * w):int(0.65 * w)] = face
     return f
 
 
-def published_mean(raw, scale):
-    return float(np.clip(raw.astype(np.float32) * scale, 0, 255).mean())
+FACE_BOX = (0.45, 0.45, 0.65, 0.80)
 
 
-print("an ordinary frame scales its bright end onto the target")
-raw = frame(200, saturated_fraction=0.0)
-scale = relay.compute_scale(raw)
-check("p99 lands on the target", abs(200 * scale - 235.0) < 1.0)
+def face_mean(raw, scale):
+    crop = relay.region(raw, FACE_BOX).astype(np.float32)
+    return float(np.clip(crop * scale, 0, 255).mean())
+
+
+print("the bright window that crushed the face no longer sets the scale")
+# The measured failure: a lit face at ~100 raw counts, a window at 900, and
+# the old whole-frame p99 metering published the face at 26 of 255.
+raw = scene(face=100, bg=60, window=900)
+old = 235.0 / float(np.percentile(raw, 99))
+check("the old whole-frame metering crushed it", face_mean(raw, old) < 30)
+s = relay.compute_scale(raw)
+check("ROI metering lifts the face above 90", face_mean(raw, s) > 90)
+
+print()
+print("a face hint meters on the face itself")
+s = relay.compute_scale(raw, face=FACE_BOX)
+check("face mean lands on the target", abs(face_mean(raw, s) - relay.FACE_TARGET_MEAN) < 2)
+# A face close enough to be bright must not clip: the p99 cap wins.
+hot = scene(face=300, bg=60)
+hot[int(0.5 * 736):int(0.52 * 736), int(0.5 * 1296):int(0.55 * 1296)] = 800
+s = relay.compute_scale(hot, face=FACE_BOX)
+crop = relay.region(hot, FACE_BOX)[::relay.METER_STRIDE, ::relay.METER_STRIDE]
+check("face highlights stay under the ceiling",
+      float(np.percentile(crop, 99)) * s <= relay.FACE_CEILING + 1e-6)
 
 print()
 print("a saturated minority must not crush the scene")
-# A window in frame, or a specular return: 5% pinned at the ceiling, the rest
-# a properly exposed scene. Scaling from the raw p99 would map 1023 -> 235 and
-# take the scene down to 200 * 235/1023 = 46, which is the bottom fifth of the
-# range and reads downstream as a dark frame.
-raw = frame(200, saturated_fraction=0.05)
-scale = relay.compute_scale(raw)
-naive = 235.0 / float(np.percentile(raw, 99))
-check("the naive scale would have crushed it", 200 * naive < 64)
-check("the scene keeps its exposure", 200 * scale > 200)
-check("the saturated part clips rather than dominating",
-      published_mean(raw, scale) > 200)
+raw = scene(face=200, bg=200)
+raw[int(0.3 * 736):int(0.9 * 736), int(0.25 * 1296):int(0.4 * 1296)] = relay.SENSOR_MAX
+s = relay.compute_scale(raw)
+check("the pinned samples are excluded", abs(200 * s - relay.ROI_TARGET_P80) < 1)
 
 print()
 print("edges")
-check("an empty frame has no scale", relay.compute_scale(frame(0)) is None)
+check("an empty frame has no scale", relay.compute_scale(scene(bg=0)) is None)
 check("an all-saturated frame still returns a scale",
-      relay.compute_scale(frame(relay.SENSOR_MAX)) is not None)
-# One percent pinned is exactly what the percentile was chosen to absorb, so
-# the two paths must agree there rather than stepping.
-raw = frame(200, saturated_fraction=0.005)
-check("a hot-pixel sprinkle changes nothing",
-      abs(relay.compute_scale(raw) - 235.0 / 200) < 1e-6)
+      relay.compute_scale(scene(bg=relay.SENSOR_MAX)) is not None)
+check("never darker than the plain shift",
+      relay.compute_scale(scene(bg=1000)) >= relay.SCALE_MIN)
+check("never more than the stretch cap",
+      relay.compute_scale(scene(bg=2)) <= relay.SCALE_MAX)
+check("a degenerate box still meters", relay.region(raw, (0.5, 0.5, 0.5, 0.5)).size == 1)
+
+print()
+print("smoothing")
+check("the first scale is taken as is", relay.smooth_scale(None, 2.0) == 2.0)
+check("a jump is limited to STEP_MAX", abs(relay.smooth_scale(1.0, 3.0) - relay.STEP_MAX) < 1e-9)
+check("and down too", abs(relay.smooth_scale(1.5, 0.3) - 1.0) < 1e-9)
+
+print()
+print("cadence")
+check("frames 0-2 are never metered", not any(relay.scale_due(f) for f in range(3)))
+check("every frame while settling", all(relay.scale_due(f) for f in range(3, 13)))
+check("slow afterwards", relay.scale_due(30) and not relay.scale_due(31))
+check("faster with a face hint", relay.scale_due(35, hinted=True) and not relay.scale_due(35))
 
 print()
 print("FAILED: " + ", ".join(fails) if fails else "all autoscale checks passed")
