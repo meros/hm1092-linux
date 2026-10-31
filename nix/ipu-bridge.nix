@@ -32,6 +32,12 @@ stdenv.mkDerivation {
 
   # The source is the whole kernel tree; only the one file gets built.
   postPatch = ''
+    # The sensor-table line is added here and not in the patch: the table's neighbours
+    # differ between kernels (7.3 added a HIMX1092 entry), a patch hunk anchored on them
+    # fails, and the line after the opening brace always exists.
+    sed -i 's|^static const struct ipu_sensor_config ipu_supported_sensors\[\] = {$|&\n\tIPU_SENSOR_CONFIG("HM1092", 1, 180480000),|' \
+      drivers/media/pci/intel/ipu-bridge.c
+    grep -q 'IPU_SENSOR_CONFIG("HM1092"' drivers/media/pci/intel/ipu-bridge.c
     mkdir -p "$NIX_BUILD_TOP/build"
     cp drivers/media/pci/intel/ipu-bridge.c "$NIX_BUILD_TOP/build/"
     cd "$NIX_BUILD_TOP/build"
