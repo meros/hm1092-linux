@@ -25,7 +25,10 @@ stdenv.mkDerivation {
 
   installPhase = ''
     runHook preInstall
+    # commonMakeFlags carry the signing rule (nixpkgs writes hm1092.ko.cer through it); the
+    # module tree build fails without that certificate.
     make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build \
+      ${lib.escapeShellArgs (kernel.commonMakeFlags or [ ])} \
       M=$PWD INSTALL_MOD_PATH=$out INSTALL_MOD_DIR=updates modules_install
     runHook postInstall
   '';

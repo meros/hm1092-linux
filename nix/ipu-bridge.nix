@@ -59,7 +59,9 @@ stdenv.mkDerivation {
 
   installPhase = ''
     runHook preInstall
+    # commonMakeFlags carry nixpkgs' signing rule, which writes the .ko.cer the module tree needs.
     make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build \
+      ${lib.escapeShellArgs (kernel.commonMakeFlags or [ ])} \
       M=$PWD INSTALL_MOD_PATH=$out INSTALL_MOD_DIR=updates modules_install
     runHook postInstall
   '';
