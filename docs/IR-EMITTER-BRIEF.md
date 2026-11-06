@@ -180,7 +180,8 @@ pure, provided the switch lands within the 4.95 ms margin. So the relay uses
 blocks of at least two frames (one mixed, the rest pure), and marks the second
 frame mixed too when a dequeue was late or a frame was dropped. That margin
 assumes the ISYS completes a buffer within a millisecond or two of the last
-row; it is not measured yet, and `verify_live.py --pattern` checks it.
+row; it is not measured yet, and nothing in this repo checks it (a live check was
+planned and is not written).
 
 What strobe would add: with the sensor driving STROBE, the LED could pulse in
 flash mode for a short exposure inside each frame, which both rejects ambient

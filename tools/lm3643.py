@@ -28,8 +28,10 @@ bypassed by a sufficiently rude signal:
      the caller believes the state to be.
 
 `SIGKILL` defeats all three, which is why the systemd unit re-asserts standby
-on start and a sleep hook forces standby before suspend. Belt, braces, and a
-third thing: this is the one subsystem where that is proportionate.
+before it starts and after it stops. Nothing forces standby before a suspend:
+no sleep hook ships with this repo, and `force_standby()` (`hm1092-torch off`)
+is what one would call from it. This is the one subsystem where this much
+belt and braces is proportionate.
 
 The torch brightness used here (40) is the value the OEM driver writes as
 `IRFlashLedIntensity`. That is a compatibility datum, NOT a measured safety
@@ -258,10 +260,10 @@ class Illuminator:
 
 
 def force_standby(bus, addr=ADDR):
-    """Unconditional standby, for sleep hooks and unit ExecStartPre/ExecStopPost.
+    """Unconditional standby, for unit ExecStartPre/ExecStopPost lines.
 
     Takes no locks, keeps no state, and swallows nothing: if it cannot reach
-    the part it raises, because a sleep hook that silently fails to darken the
+    the part it raises, because a caller that silently fails to darken the
     emitter is worse than one that fails loudly.
     """
     fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR | os.O_CLOEXEC)

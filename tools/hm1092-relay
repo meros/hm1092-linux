@@ -301,10 +301,11 @@ def set_ctrl(path, cid, value):
 # ---- per-frame emitter schedule and the frame tag ----------------------------
 #
 # A consumer can ask for the LED to follow a schedule it chose (`pattern` on
-# the control socket): one bit per block of frames, lit or dark. faced uses a
-# random one per attempt, for two things. A replayed or injected video cannot
-# follow a schedule it does not know, so the face region brightening and
-# dimming on cue is evidence of a live scene lit by THIS emitter. And a dark
+# the control socket): one bit per block of frames, lit or dark. A face
+# verifier can use a random one per attempt (the author's, `faced`, is not part
+# of this repo), for two things. A replayed or injected video cannot follow a
+# schedule it does not know, so the face region brightening and dimming on cue
+# is evidence of a live scene lit by THIS emitter. And a dark
 # frame next to a lit one gives lit-minus-dark, which cancels everything the
 # emitter did not light: the window, the sun, a lamp.
 #

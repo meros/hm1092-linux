@@ -309,8 +309,8 @@ in
               exit 1
             fi
 
-            # Record the bus before streaming, so ExecStopPost and the sleep
-            # hook can darken the emitter without re-walking the media graph.
+            # Record the bus before streaming, so ExecStopPost can darken the
+            # emitter without re-walking the media graph.
             mkdir -p /run/hm1092
             printf '%s' "$HM1092_I2C_BUS" > /run/hm1092/i2c-bus
 
