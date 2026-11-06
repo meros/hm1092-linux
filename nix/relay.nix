@@ -15,7 +15,7 @@
 
 python3.pkgs.buildPythonApplication {
   pname = "hm1092-relay";
-  version = "0.1.0";
+  version = import ./version.nix;
   format = "other";
 
   src = ../tools;

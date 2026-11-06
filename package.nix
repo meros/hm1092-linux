@@ -11,7 +11,7 @@
 
 stdenv.mkDerivation {
   pname = "hm1092";
-  version = "0.1.0";
+  version = import ./nix/version.nix;
 
   src = ./src;
 
@@ -38,6 +38,6 @@ stdenv.mkDerivation {
     homepage = "https://github.com/meros/hm1092-linux";
     license = lib.licenses.gpl2Only;
     platforms = lib.platforms.linux;
-    broken = kernel.kernelOlder "6.17";
+    broken = kernel.kernelOlder "6.18";
   };
 }
