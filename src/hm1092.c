@@ -10,8 +10,6 @@
  * Structure follows drivers/media/i2c/ov01a10.c.
  */
 
-#include <linux/unaligned.h>
-
 #include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
@@ -340,9 +338,12 @@ static void hm1092_fill_format(struct v4l2_mbus_framefmt *fmt,
 	fmt->width = mode->width;
 	fmt->height = mode->height;
 	/*
-	 * The sensor is monochrome. The IPU7 ISYS only accepts Bayer RAW10 on
-	 * its CSI-2 pads, so the stream is described as SGRBG10 and consumers
-	 * treat every "Bayer" sample as a luma sample.
+	 * The sensor is monochrome, which would be MEDIA_BUS_FMT_Y10_1X10. The
+	 * IPU7 ISYS (staging, Linux 7.3.1) lists Y10 on its CSI-2 subdevice but
+	 * has no Y10 pixel format on its capture nodes, so a Y10 stream cannot
+	 * be captured end to end; IPU6 has one. The stream is therefore
+	 * described as SGRBG10 and consumers treat every "Bayer" sample as a
+	 * luma sample. Read from the source, not tried on hardware.
 	 */
 	fmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
 	fmt->field = V4L2_FIELD_NONE;
@@ -659,7 +660,7 @@ static int hm1092_identify_module(struct hm1092 *hm1092)
 		return -ENXIO;
 	}
 
-	dev_info(hm1092->dev, "Himax HM1092 detected, chip id 0x%llx\n", val);
+	dev_dbg(hm1092->dev, "Himax HM1092 detected, chip id 0x%llx\n", val);
 
 	return 0;
 }
@@ -825,5 +826,6 @@ static struct i2c_driver hm1092_i2c_driver = {
 };
 module_i2c_driver(hm1092_i2c_driver);
 
+MODULE_AUTHOR("Alexander Schrab <alexander.schrab@gmail.com>");
 MODULE_DESCRIPTION("Himax HM1092 mono/NIR sensor driver");
 MODULE_LICENSE("GPL");

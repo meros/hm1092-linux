@@ -1,3 +1,17 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Register tables for the Himax HM1092, included by hm1092.c.
+ *
+ * Recovered from the sensor's Windows driver (hm1092.sys); see
+ * docs/REVERSE-ENGINEERING.md. There is no public datasheet, so the meaning
+ * of most registers is not known beyond what the driver relies on.
+ *
+ * The vendor driver has a second 648x368 table for 60 fps. It differs from the
+ * 30 fps one below only in the frame length (0x0340/0x0341 = 370 lines instead
+ * of 740), so it is not carried here: the driver's vertical blanking range
+ * already reaches that value. 60 fps has not been tried on hardware.
+ */
+
 static const struct reg_sequence hm1092_global_regs[] = {
 	{ 0x0103, 0x00 },
 	{ 0x0000, 0x00 },
@@ -171,35 +185,6 @@ static const struct reg_sequence hm1092_mode_1296x736_regs[] = {
 	{ 0x0342, 0x05 },
 	{ 0x0343, 0xe4 },
 	{ 0x0387, 0x01 },
-	{ 0x4800, 0xac },
-	{ 0x0104, 0x01 },
-	{ 0x0104, 0x00 },
-	{ 0x4801, 0xae },
-};
-
-static const struct reg_sequence hm1092_mode_648x368_60_regs[] = {
-	{ 0x0202, 0x01 },
-	{ 0x0203, 0x68 },
-	{ 0x0340, 0x01 },
-	{ 0x0341, 0x72 },
-	{ 0x0342, 0x06 },
-	{ 0x0343, 0x54 },
-	{ 0x0344, 0x00 },
-	{ 0x0345, 0x00 },
-	{ 0x0346, 0x00 },
-	{ 0x0347, 0x00 },
-	{ 0x0348, 0x05 },
-	{ 0x0349, 0x0d },
-	{ 0x034a, 0x02 },
-	{ 0x034b, 0xdd },
-	{ 0x034c, 0x02 },
-	{ 0x034d, 0x88 },
-	{ 0x034e, 0x01 },
-	{ 0x034f, 0x70 },
-	{ 0x0383, 0x00 },
-	{ 0x0387, 0x10 },
-	{ 0x0390, 0x03 },
-	{ 0x50f2, 0x51 },
 	{ 0x4800, 0xac },
 	{ 0x0104, 0x01 },
 	{ 0x0104, 0x00 },
