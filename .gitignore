@@ -21,3 +21,4 @@ result
 result-*
 *.symvers
 .tmp_versions/
+build-ipu-bridge/

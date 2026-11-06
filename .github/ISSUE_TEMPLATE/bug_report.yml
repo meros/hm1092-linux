@@ -1,0 +1,80 @@
+name: Bug report or "does it work on my laptop"
+description: The driver does not probe, does not stream, or the picture is wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks. The README has a section, "Check your ACPI HID and the kernel
+        log", that finds which link is missing; the answers below usually
+        settle it. Please do not paste a captured face image you would not
+        want public.
+  - type: input
+    id: laptop
+    attributes:
+      label: Laptop model
+      description: "`cat /sys/class/dmi/id/{sys_vendor,product_name,product_version,board_name}`"
+    validations:
+      required: true
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel
+      description: "`uname -a`. Linux 6.18 or newer is required."
+    validations:
+      required: true
+  - type: input
+    id: hid
+    attributes:
+      label: ACPI HID of the sensor
+      description: "`ls /sys/bus/acpi/devices | grep -iE 'HM1092|HIMX1092'` (write 'none' if nothing matches)"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How it was installed
+      options:
+        - NixOS module
+        - DKMS
+        - make install
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: bridge
+    attributes:
+      label: ipu-bridge
+      description: Which patches are in the ipu-bridge you booted.
+      options:
+        - Patch 0001 only
+        - Patches 0001 and 0002
+        - Stock kernel module (mainline has HIMX1092 only)
+        - Other or unsure
+    validations:
+      required: true
+  - type: textarea
+    id: dmesg
+    attributes:
+      label: Kernel log
+      description: "`sudo dmesg | grep -iE 'hm1092|himx1092|ipu|v4l2|media'` from a boot with the modules installed, and `sudo cat /sys/kernel/debug/devices_deferred` if the driver is not bound."
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: list
+    attributes:
+      label: Output of `hm1092-capture --list`
+      render: text
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Emitter
+      options:
+        - label: The IR emitter stayed lit when it should not have. (Say so first, then everything else.)
