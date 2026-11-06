@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """hm1092-relay — publish the HM1092 IR sensor as an 8-bit grayscale
 v4l2loopback node, lighting the IR illuminator while someone is watching.
 

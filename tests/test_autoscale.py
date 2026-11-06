@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Autoscale tests for hm1092-relay.
 
 The relay publishes 8-bit frames scaled from the sensor's 10 bits, and the

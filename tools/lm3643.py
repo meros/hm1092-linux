@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """lm3643 — the TI LM3643 IR illuminator, as wired on the ThinkPad X9-14 Gen 1.
 
 There is no kernel driver for this part, so whoever captures frames also drives

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Capture a frame from a Himax HM1092 IR sensor behind an Intel IPU6/IPU7.
 
 Configures the media graph, optionally turns the IR illuminator on for the

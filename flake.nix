@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 {
   description = "Himax HM1092 (Windows Hello IR camera) driver for Linux";
 

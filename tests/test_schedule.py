@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Control-socket parsing, the per-frame emitter schedule, and the frame tag.
 
 The schedule decides which frames a consumer may treat as lit, dark or mixed.

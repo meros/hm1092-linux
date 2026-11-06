@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Emitter-safety tests for lm3643.
 
 These cover the caps that bound how long the IR LED can be lit. They are the
