@@ -1,0 +1,43 @@
+From: Alexander Schrab <alexander.schrab@gmail.com>
+Subject: [PATCH] media: ipu-bridge: Mark the ThinkPad X9-14 HM1092 as upside down
+
+The IR camera of the ThinkPad X9-14 (machine types 21QA and 21QB) is
+mounted upside down like its RGB camera, and its SSDB and _PLD still
+report a rotation of 0 degrees. The kernel already lists both machine
+types for the RGB sensor (SONY471A). Add the same two machine types for
+the HM1092 so the "rotation" property reaches userspace as 180.
+
+ipu_bridge_parse_rotation() walks every matching DMI entry, so one entry
+per sensor on the same machine works. That loop is in v7.3 and later;
+older kernels use dmi_first_match() and would let the SONY471A entry
+shadow these.
+
+Needs the HM1092 sensor-table entry to be of any use.
+
+Signed-off-by: Alexander Schrab <alexander.schrab@gmail.com>
+---
+--- a/drivers/media/pci/intel/ipu-bridge.c
++++ b/drivers/media/pci/intel/ipu-bridge.c
+@@ -169,6 +169,22 @@
+ 		.driver_data = "SONY471A",
+ 	},
+ 	{
++		/* Lenovo X9-14, IR camera */
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "LENOVO"),
++			DMI_MATCH(DMI_BOARD_NAME, "21QA"),
++		},
++		.driver_data = "HM1092",
++	},
++	{
++		/* Lenovo X9-14, IR camera */
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "LENOVO"),
++			DMI_MATCH(DMI_BOARD_NAME, "21QB"),
++		},
++		.driver_data = "HM1092",
++	},
++	{
+ 		/* Lenovo X9-15 */
+ 		.matches = {
+ 			DMI_MATCH(DMI_SYS_VENDOR, "LENOVO"),

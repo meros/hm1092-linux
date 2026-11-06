@@ -1,0 +1,24 @@
+From: Alexander Schrab <alexander.schrab@gmail.com>
+Subject: [PATCH] media: ipu-bridge: Log the SSDB fields at debug level
+
+Log the SSDB fields of each sensor at debug level, so that the link,
+lane count, MCLK and rotation the firmware reports can be read with
+dynamic debug when working out a new sensor's configuration. Optional;
+the HM1092 support does not depend on it.
+
+Signed-off-by: Alexander Schrab <alexander.schrab@gmail.com>
+---
+--- a/drivers/media/pci/intel/ipu-bridge.c
++++ b/drivers/media/pci/intel/ipu-bridge.c
+@@ -313,6 +313,11 @@
+ 	sensor->link = ssdb.link;
+ 	sensor->lanes = ssdb.lanes;
+ 	sensor->mclkspeed = ssdb.mclkspeed;
++
++	dev_dbg(ADEV_DEV(adev),
++		"SSDB: link %u, lanes %u, mclk %u Hz, vcmtype %u, degree %u\n",
++		ssdb.link, ssdb.lanes, ssdb.mclkspeed, ssdb.vcmtype,
++		ssdb.degree);
+ 	sensor->rotation = ipu_bridge_parse_rotation(adev, &ssdb);
+ 	sensor->orientation = ipu_bridge_parse_orientation(adev);
+ 

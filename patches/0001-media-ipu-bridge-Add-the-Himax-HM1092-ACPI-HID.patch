@@ -1,0 +1,29 @@
+From: Alexander Schrab <alexander.schrab@gmail.com>
+Subject: [PATCH] media: ipu-bridge: Add the Himax HM1092 ACPI HID
+
+The Himax HM1092 near-infrared sensor behind the Windows Hello camera
+of Lenovo ThinkPads with Intel IPU6/IPU7 enumerates as ACPI device
+"HM1092", not "HIMX1092". Without an entry in ipu_supported_sensors[]
+ipu-bridge builds no fwnode graph endpoint for it, so no sensor driver
+ever probes.
+
+The link frequency is not documented by the vendor. 180480000 Hz is
+derived from the sensor's 1296x736 mode timing (LLP 1508, FLL 798,
+30 fps, 10 bits per sample, one lane) and agrees with the SSDB, which
+reports link 1, lanes 1 and mclk 19.2 MHz on a ThinkPad X9-14 Gen 1.
+
+The entry sits after the HIMX2172 one to keep the table sorted by HID.
+
+Signed-off-by: Alexander Schrab <alexander.schrab@gmail.com>
+---
+--- a/drivers/media/pci/intel/ipu-bridge.c
++++ b/drivers/media/pci/intel/ipu-bridge.c
+@@ -54,6 +54,8 @@
+ 	IPU_SENSOR_CONFIG("HIMX2170", 1, 384000000),
+ 	/* Himax HM2172 */
+ 	IPU_SENSOR_CONFIG("HIMX2172", 1, 384000000),
++	/* Himax HM1092 */
++	IPU_SENSOR_CONFIG("HM1092", 1, 180480000),
+ 	/* GalaxyCore GC0310 */
+ 	IPU_SENSOR_CONFIG("INT0310", 1, 55692000),
+ 	/* Omnivision OV5693 */

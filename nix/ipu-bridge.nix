@@ -4,8 +4,9 @@
   kernel,
 }:
 
-# ipu-bridge with the HM1092 added to its sensor table, plus a DMI quirk that
-# marks the ThinkPad X9-14's IR module as physically inverted.
+# ipu-bridge with the HM1092 added to its sensor table and, on kernels 7.3 and
+# newer, a DMI quirk that marks the ThinkPad X9-14's IR module as physically
+# inverted. The patches are in ../patches.
 #
 # ipu-bridge translates the ACPI SSDB tables into the fwnode graph that binds a
 # sensor to an IPU CSI-2 port. Its supported-sensor list is a static array, so a
@@ -28,16 +29,19 @@ stdenv.mkDerivation {
 
   src = kernel.src;
 
-  patches = [ ../patches/ipu-bridge-hm1092.patch ];
+  # 0001 adds the HM1092 sensor-table entry and applies to every kernel that has
+  # ipu-bridge with a sorted table (checked on 6.18, 6.19, 7.0 to 7.3). 0002, the
+  # ThinkPad X9-14 rotation quirk, needs the DMI table and the walk over every
+  # matching entry that arrived in 7.3; on older kernels it is skipped and the
+  # IR camera is reported as not rotated. 0003 (SSDB debug print) is optional
+  # and not applied here.
+  patches = [
+    ../patches/0001-media-ipu-bridge-Add-the-Himax-HM1092-ACPI-HID.patch
+  ]
+  ++ lib.optional (lib.versionAtLeast kernel.version "7.3") ../patches/0002-media-ipu-bridge-Mark-the-ThinkPad-X9-14-HM1092-as-upside-down.patch;
 
   # The source is the whole kernel tree; only the one file gets built.
   postPatch = ''
-    # The sensor-table line is added here and not in the patch: the table's neighbours
-    # differ between kernels (7.3 added a HIMX1092 entry), a patch hunk anchored on them
-    # fails, and the line after the opening brace always exists.
-    sed -i 's|^static const struct ipu_sensor_config ipu_supported_sensors\[\] = {$|&\n\tIPU_SENSOR_CONFIG("HM1092", 1, 180480000),|' \
-      drivers/media/pci/intel/ipu-bridge.c
-    grep -q 'IPU_SENSOR_CONFIG("HM1092"' drivers/media/pci/intel/ipu-bridge.c
     mkdir -p "$NIX_BUILD_TOP/build"
     cp drivers/media/pci/intel/ipu-bridge.c "$NIX_BUILD_TOP/build/"
     cd "$NIX_BUILD_TOP/build"
