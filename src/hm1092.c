@@ -164,6 +164,8 @@ struct hm1092 {
 
 	const struct hm1092_mode *cur_mode;
 	u32 link_freq_index;
+	/* Protected by the subdev state lock, which is the control lock. */
+	bool streaming;
 
 	struct clk *clk;
 	struct gpio_desc *reset;
@@ -415,8 +417,10 @@ static int hm1092_set_stream(struct v4l2_subdev *sd, int enable)
 			pm_runtime_put(hm1092->dev);
 			goto unlock;
 		}
+		hm1092->streaming = true;
 	} else {
 		hm1092_stop_streaming(hm1092);
+		hm1092->streaming = false;
 		pm_runtime_put(hm1092->dev);
 	}
 
@@ -435,6 +439,10 @@ static int hm1092_set_format(struct v4l2_subdev *sd,
 	struct v4l2_mbus_framefmt *format;
 	struct v4l2_rect *crop;
 	s64 exposure_max, h_blank;
+
+	/* The mode registers are written at stream-on; do not change them now. */
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && hm1092->streaming)
+		return -EBUSY;
 
 	mode = hm1092_find_mode(fmt->format.width, fmt->format.height);
 
