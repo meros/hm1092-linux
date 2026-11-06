@@ -262,8 +262,13 @@ static int hm1092_init_controls(struct hm1092 *hm1092)
 {
 	const struct hm1092_mode *mode = hm1092->cur_mode;
 	struct v4l2_ctrl_handler *ctrl_hdlr = &hm1092->ctrl_handler;
+	struct v4l2_fwnode_device_properties props;
 	s64 exposure_max, h_blank, pixel_rate;
 	int ret;
+
+	ret = v4l2_fwnode_device_parse(hm1092->dev, &props);
+	if (ret)
+		return ret;
 
 	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 10);
 	if (ret)
@@ -319,6 +324,9 @@ static int hm1092_init_controls(struct hm1092 *hm1092)
 				     V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(hm1092_test_pattern_menu) - 1,
 				     0, 0, hm1092_test_pattern_menu);
+
+	/* Orientation and rotation, as ipu-bridge or the firmware report them. */
+	v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &hm1092_ctrl_ops, &props);
 
 	if (ctrl_hdlr->error) {
 		ret = ctrl_hdlr->error;
