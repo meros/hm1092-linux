@@ -288,7 +288,11 @@ def main():
                 print("warning: could not enable the illuminator",
                       file=sys.stderr)
 
-    tmp = args.keep_raw or tempfile.mktemp(suffix=".raw")
+    if args.keep_raw:
+        tmp = args.keep_raw
+    else:
+        fd, tmp = tempfile.mkstemp(suffix=".raw", prefix="hm1092-")
+        os.close(fd)
     try:
         run(["v4l2-ctl", "-d", node, "--stream-mmap=4",
              "--stream-count=%d" % args.frames,
