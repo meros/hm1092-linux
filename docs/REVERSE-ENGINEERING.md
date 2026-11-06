@@ -124,7 +124,8 @@ which matches the `360 960 000` in the descriptor to within the rounding of
 "30 fps" (the real rate is 29.995). One lane, so the DDR clock is half:
 **180 480 000 Hz**.
 
-Confirm rather than trust: add a `dev_dbg` to `ipu_bridge_parse_ssdb()` and read
+Confirm rather than trust: apply `patches/0003`, which adds a `dev_dbg` to
+`ipu_bridge_parse_ssdb()`, boot with `dyndbg="file ipu-bridge.c +p"` and read
 what the firmware says.
 
 ```
