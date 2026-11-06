@@ -360,6 +360,21 @@ static void hm1092_fill_format(struct v4l2_mbus_framefmt *fmt,
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 }
 
+/*
+ * Both modes read the whole pixel array. The vendor's 648x368 table programs
+ * the readout window (0x0344..0x034b) to the full array and halves only the
+ * output size (0x034c..0x034f), so it is a 2:1 reduction of the full field of
+ * view, not a crop. The window ends at 1293 and 733 there; the array's real
+ * edge is not documented, so report the native rectangle.
+ */
+static void hm1092_fill_crop(struct v4l2_rect *crop)
+{
+	crop->left = 0;
+	crop->top = 0;
+	crop->width = HM1092_NATIVE_WIDTH;
+	crop->height = HM1092_NATIVE_HEIGHT;
+}
+
 static int hm1092_start_streaming(struct hm1092 *hm1092)
 {
 	const struct hm1092_mode *mode = hm1092->cur_mode;
@@ -437,7 +452,6 @@ static int hm1092_set_format(struct v4l2_subdev *sd,
 	struct hm1092 *hm1092 = to_hm1092(sd);
 	const struct hm1092_mode *mode;
 	struct v4l2_mbus_framefmt *format;
-	struct v4l2_rect *crop;
 	s64 exposure_max, h_blank;
 
 	/* The mode registers are written at stream-on; do not change them now. */
@@ -450,11 +464,7 @@ static int hm1092_set_format(struct v4l2_subdev *sd,
 	hm1092_fill_format(format, mode);
 	fmt->format = *format;
 
-	crop = v4l2_subdev_state_get_crop(state, 0);
-	crop->left = 0;
-	crop->top = 0;
-	crop->width = mode->width;
-	crop->height = mode->height;
+	hm1092_fill_crop(v4l2_subdev_state_get_crop(state, 0));
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
 		return 0;
@@ -482,14 +492,9 @@ static int hm1092_init_state(struct v4l2_subdev *sd,
 {
 	struct v4l2_mbus_framefmt *format =
 		v4l2_subdev_state_get_format(state, 0);
-	struct v4l2_rect *crop = v4l2_subdev_state_get_crop(state, 0);
 
 	hm1092_fill_format(format, &supported_modes[0]);
-
-	crop->left = 0;
-	crop->top = 0;
-	crop->width = supported_modes[0].width;
-	crop->height = supported_modes[0].height;
+	hm1092_fill_crop(v4l2_subdev_state_get_crop(state, 0));
 
 	return 0;
 }
