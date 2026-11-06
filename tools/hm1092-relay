@@ -298,6 +298,42 @@ def set_ctrl(path, cid, value):
         os.close(fd)
 
 
+# VIDIOC_G_CTRL = _IOWR('V', 27, struct v4l2_control), and the read-only
+# control the driver fills from the fwnode "rotation" property that ipu-bridge
+# builds (V4L2_CID_CAMERA_SENSOR_ROTATION, in degrees).
+VIDIOC_G_CTRL = 0xC008561B
+V4L2_CID_CAMERA_SENSOR_ROTATION = 0x009A0923
+
+
+def get_ctrl(path, cid):
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        buf = fcntl.ioctl(fd, VIDIOC_G_CTRL, struct.pack("<Ii", cid, 0))
+    finally:
+        os.close(fd)
+    return struct.unpack("<Ii", buf)[1]
+
+
+def want_rotate180(force, subdev, read=get_ctrl):
+    """Whether to publish the frame rotated by 180 degrees.
+
+    `force` is the --rotate180 flag and always wins. Otherwise the sensor
+    driver's rotation control decides, when there is a subdev to ask and the
+    control reads. Anything else falls back to the old default, no rotation.
+    The control says 180 only if the kernel knew the module is inverted: ACPI
+    reports 0 for the ThinkPad X9-14, and the DMI quirk that corrects it needs
+    kernel 7.3 or the ipu-bridge patch in patches/. Elsewhere pass --rotate180.
+    """
+    if force:
+        return True
+    if not subdev:
+        return False
+    try:
+        return read(subdev, V4L2_CID_CAMERA_SENSOR_ROTATION) == 180
+    except OSError:
+        return False
+
+
 # ---- per-frame emitter schedule and the frame tag ----------------------------
 #
 # A consumer can ask for the LED to follow a schedule it chose (`pattern` on
@@ -491,10 +527,11 @@ def main():
     ap.add_argument("--fixed-scale", action="store_true",
                     help="plain 10->8 bit shift instead of autoscaling")
     ap.add_argument("--rotate180", action="store_true",
-                    help="publish the frame rotated 180 degrees. Needed where "
-                         "the module is mounted inverted, which the ThinkPad "
-                         "X9-14's is; dlib's face detector is not rotation "
-                         "invariant, so an upside-down frame finds no face")
+                    help="always publish the frame rotated 180 degrees. Without "
+                         "it the rotation the sensor driver reports on --subdev "
+                         "decides (180 rotates, anything else does not). dlib's "
+                         "face detector is not rotation invariant, so an "
+                         "upside-down frame finds no face")
     ap.add_argument("--control", default=None,
                     help="path of the root-only control socket (face hints, "
                          "prewarm, emitter patterns); off when not given")
@@ -505,7 +542,8 @@ def main():
     ap.add_argument("--prewarm-max-ms", type=int, default=3000,
                     help="longest unlit prewarm a control message may ask for")
     ap.add_argument("--subdev", default=None,
-                    help="the sensor's v4l-subdev node, for --analogue-gain")
+                    help="the sensor's v4l-subdev node, for --analogue-gain and "
+                         "for reading the module's rotation")
     ap.add_argument("--analogue-gain", type=int, default=None,
                     help="sensor analogue gain to set once at start (driver "
                          "range 0-240, default 32)")
@@ -519,6 +557,8 @@ def main():
         ap.error(f"--analogue-gain {args.analogue_gain} outside 0-240")
 
     w, h = args.width, args.height
+    rotate180 = want_rotate180(args.rotate180, args.subdev)
+    log("rotating the frame 180 degrees" if rotate180 else "frame not rotated")
     lamp = Illuminator(args.i2c_bus, args.i2c_addr, args.torch,
                        max_burst_s=args.max_illumination_ms / 1000.0,
                        duty_window_s=args.duty_window_s,
@@ -850,7 +890,7 @@ def main():
             if len(buf) < stride * h:
                 continue
             raw = as_u16(buf, w, h, stride)
-            pub = raw[::-1, ::-1] if args.rotate180 else raw
+            pub = raw[::-1, ::-1] if rotate180 else raw
 
             if face_hint is not None and boottime() - face_hint_at > FACE_HINT_TTL_S:
                 face_hint = None

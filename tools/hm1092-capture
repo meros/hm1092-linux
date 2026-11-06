@@ -123,6 +123,30 @@ def torch_off():
             _lamp = None
 
 
+def parse_rotation(text):
+    """The rotation from `v4l2-ctl --get-ctrl=camera_sensor_rotation` output
+    ("camera_sensor_rotation: 180"), or None when it is not there."""
+    m = re.search(r":\s*(\d+)\s*$", text.strip())
+    return int(m.group(1)) if m else None
+
+
+def want_rotate(no_rotate, force, rotation):
+    """Whether to rotate the frame by 180 degrees.
+
+    --no-rotate and --rotate180 override. Otherwise the rotation the driver
+    reports decides; if it reports nothing (an older driver build, or no
+    subdev) the old default applies, which is to rotate. The control says 180
+    only where the kernel knows the module is inverted: ACPI reports 0 for the
+    ThinkPad X9-14 and the DMI quirk needs kernel 7.3 or the ipu-bridge patch
+    in patches/, so elsewhere pass --rotate180.
+    """
+    if no_rotate:
+        return False
+    if force:
+        return True
+    return True if rotation is None else rotation == 180
+
+
 def sensor_i2c_bus(sensor_ent):
     # Entity names look like "hm1092 2-0024": adapter 2, address 0x24.
     m = re.search(r"\s(\d+)-[0-9a-f]{4}$", sensor_ent)
@@ -202,6 +226,10 @@ def main():
                     help="leave the IR illuminator off")
     ap.add_argument("--no-rotate", action="store_true",
                     help="do not apply the 180 degree flip")
+    ap.add_argument("--rotate180", action="store_true",
+                    help="apply the 180 degree flip whatever the driver says "
+                         "(default: follow the sensor's rotation control, and "
+                         "flip if it is not available)")
     ap.add_argument("--raw", action="store_true",
                     help="no autoscaling; straight 10->8 bit truncation")
     ap.add_argument("--keep-raw", metavar="PATH",
@@ -294,18 +322,27 @@ def main():
         fd, tmp = tempfile.mkstemp(suffix=".raw", prefix="hm1092-")
         os.close(fd)
     try:
-        run(["v4l2-ctl", "-d", node, "--stream-mmap=4",
-             "--stream-count=%d" % args.frames,
-             "--stream-to=%s" % tmp, "--stream-poll"], timeout=60)
-    finally:
-        if lit:
-            torch_off()
+        try:
+            run(["v4l2-ctl", "-d", node, "--stream-mmap=4",
+                 "--stream-count=%d" % args.frames,
+                 "--stream-to=%s" % tmp, "--stream-poll"], timeout=60)
+        finally:
+            if lit:
+                torch_off()
 
-    gray, n, lo, hi = decode(tmp, args.width, args.height, stride, frame_size,
-                             not args.no_rotate, not args.raw)
-    write_png(args.output, args.width, args.height, gray)
-    if not args.keep_raw and os.path.exists(tmp):
-        os.unlink(tmp)
+        rotation = None
+        if subdev:
+            rotation = parse_rotation(
+                run(["v4l2-ctl", "-d", subdev,
+                     "--get-ctrl=camera_sensor_rotation"]).stdout)
+        rotate = want_rotate(args.no_rotate, args.rotate180, rotation)
+
+        gray, n, lo, hi = decode(tmp, args.width, args.height, stride,
+                                 frame_size, rotate, not args.raw)
+        write_png(args.output, args.width, args.height, gray)
+    finally:
+        if not args.keep_raw and os.path.exists(tmp):
+            os.unlink(tmp)
 
     print("captured %d frames, 10-bit levels %d..%d%s -> %s"
           % (n, lo, hi, "" if lit else " (illuminator off)", args.output))
