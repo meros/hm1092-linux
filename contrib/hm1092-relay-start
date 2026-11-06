@@ -1,0 +1,68 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Start hm1092-relay for contrib/hm1092-relay.service. The NixOS module does the
+# same from nix/module.nix; this is the version for everyone else.
+#
+# Resolves the capture node, the sensor subdev and the i2c bus of the LM3643
+# from the media graph at start, because their numbers move with probe order
+# (a USB webcam plugged in first shifts every /dev/video*). Records the bus in
+# /run/hm1092/i2c-bus so hm1092-torch-off can darken the emitter without
+# walking the graph again.
+#
+# Settings come from /etc/default/hm1092-relay (see hm1092-relay.default).
+set -eu
+
+: "${HM1092_SINK:?set HM1092_SINK in /etc/default/hm1092-relay}"
+width=${HM1092_WIDTH:-1296}
+height=${HM1092_HEIGHT:-736}
+torch=${HM1092_TORCH:-40}
+
+conf=""
+i=0
+while [ "$i" -lt 60 ]; do
+  if conf=$(hm1092-capture --configure-only -W "$width" -H "$height" 2>/dev/null) &&
+    [ -n "$conf" ]; then
+    break
+  fi
+  conf=""
+  i=$((i + 1))
+  sleep 1
+done
+
+if [ -z "$conf" ]; then
+  echo "hm1092-relay: no hm1092 capture node in any media graph" >&2
+  exit 1
+fi
+
+HM1092_NODE=""
+HM1092_I2C_BUS=""
+HM1092_SUBDEV=""
+eval "$conf"
+
+if [ -z "$HM1092_NODE" ]; then
+  echo "hm1092-relay: capture node not reported" >&2
+  exit 1
+fi
+if [ -z "$HM1092_I2C_BUS" ]; then
+  echo "hm1092-relay: i2c bus not derivable; refusing to start" >&2
+  echo "hm1092-relay: without it the emitter cannot be turned off" >&2
+  exit 1
+fi
+
+mkdir -p /run/hm1092
+printf '%s' "$HM1092_I2C_BUS" > /run/hm1092/i2c-bus
+
+echo "hm1092-relay: source $HM1092_NODE -> sink $HM1092_SINK (i2c-$HM1092_I2C_BUS)"
+
+# The unquoted ${HM1092_RELAY_ARGS} is deliberate: extra flags, split on spaces
+# (for example --rotate180 on a kernel without the rotation quirk).
+# shellcheck disable=SC2086
+exec hm1092-relay \
+  -i "$HM1092_NODE" -o "$HM1092_SINK" \
+  -W "$width" -H "$height" \
+  --i2c-bus "$HM1092_I2C_BUS" \
+  --torch "$torch" \
+  --control /run/hm1092/control \
+  ${HM1092_SUBDEV:+--subdev "$HM1092_SUBDEV"} \
+  ${HM1092_RELAY_ARGS:-}

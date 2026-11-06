@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Example unit for hm1092-relay on distributions other than NixOS (where
+# hardware.hm1092.relay.enable generates the equivalent). Not tested on
+# hardware by the author; it follows the generated one.
+#
+# Install:
+#   install -m755 tools/hm1092-capture tools/hm1092-relay /usr/local/bin/
+#   install -m644 tools/lm3643.py /usr/local/bin/          # next to the scripts
+#   install -m755 contrib/hm1092-relay-start /usr/local/libexec/
+#   install -m755 contrib/hm1092-torch-off /usr/local/libexec/
+#   install -m644 contrib/hm1092-relay.default /etc/default/hm1092-relay
+#   install -m644 contrib/hm1092-relay.service /etc/systemd/system/
+#   systemctl enable --now hm1092-relay.service
+# The relay needs python3 with numpy and linuxpy, and v4l-utils and i2c-tools
+# on PATH (media-ctl, v4l2-ctl); load i2c-dev (contrib/modules-load.conf).
+
+[Unit]
+Description=HM1092 IR camera to a grayscale v4l2loopback node
+After=systemd-modules-load.service systemd-udev-settle.service
+# If this unit stays down the sink node has no producer, and a node with no
+# producer is one something else can claim. Never rate-limit the restarts.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile=/etc/default/hm1092-relay
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+Restart=always
+RestartSec=3
+# The relay's select loop wakes at least every 200 ms, so a clean stop takes
+# well under a second. Waiting longer only delays the SIGKILL that leaves the
+# emitter lit.
+TimeoutStopSec=2
+
+# Force standby before starting and after stopping. The start-side call
+# matters: if the previous instance was SIGKILLed the emitter may still be on.
+ExecStartPre=/usr/local/libexec/hm1092-torch-off
+ExecStart=/usr/local/libexec/hm1092-relay-start
+ExecStopPost=/usr/local/libexec/hm1092-torch-off
+
+# No PrivateDevices, DeviceAllow or ProtectClock: listing devices turns on
+# device whitelisting, and this needs /dev/i2c-*, the v4l2 nodes and
+# /dev/media*, which is a separate dynamic major.
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

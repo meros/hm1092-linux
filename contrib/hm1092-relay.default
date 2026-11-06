@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Settings for hm1092-relay.service, read from /etc/default/hm1092-relay.
+
+# The v4l2loopback node to publish on. You allocate it yourself, for example
+#   options v4l2loopback devices=1 video_nr=45 exclusive_caps=1 card_label="IR camera"
+# in /etc/modprobe.d/. Required.
+HM1092_SINK=/dev/video45
+
+# Sensor mode to configure and publish.
+HM1092_WIDTH=1296
+HM1092_HEIGHT=736
+
+# LM3643 torch level, 0-127. 40 is what Intel's Windows driver uses; it is a
+# compatibility value, not a measured eye-safety limit. See README, Safety.
+HM1092_TORCH=40
+
+# Extra flags for hm1092-relay. Without --rotate180 the relay follows the
+# sensor's rotation control, which reads 180 for the ThinkPad X9-14 only with
+# the ipu-bridge patches on kernel 7.3 or newer.
+HM1092_RELAY_ARGS=""

@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Force the LM3643 IR emitter into standby on the bus the relay recorded. Used
+# as ExecStartPre and ExecStopPost of contrib/hm1092-relay.service: if the
+# previous relay was SIGKILLed its cleanup never ran and the emitter may still
+# be lit, and nothing else will turn it off.
+#
+# It never sweeps /dev/i2c-*: address 0x63 is not unique to the LM3643, and
+# writing a standby value to whatever else answers there on another bus can
+# break an unrelated device. If the bus is unknown there is nothing safe to do.
+set -u
+
+bus_file=/run/hm1092/i2c-bus
+[ -r "$bus_file" ] || exit 0
+bus=$(cat "$bus_file" 2>/dev/null) || exit 0
+case "$bus" in
+  "" | *[!0-9]*) exit 0 ;;
+esac
+[ -e "/dev/i2c-$bus" ] || exit 0
+
+# lm3643.py is installed next to hm1092-relay; its command line is
+# `--bus N off`.
+dir=$(dirname "$(command -v hm1092-relay)")
+python3 "$dir/lm3643.py" --bus "$bus" off > /dev/null 2>&1 || true
+exit 0

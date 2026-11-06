@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Own the relay's v4l2loopback node by a dedicated group, not "video".
+#
+# Whoever can open the node's OUTPUT side can inject frames, and an injected
+# frame is a face-unlock bypass that needs neither a photo nor physical access.
+# Create a group holding only the accounts that may authenticate (howdy's, say)
+# and name it here. Match the node your HM1092_SINK points at.
+#
+#   groupadd --system irauth
+#   install -m644 contrib/99-hm1092-relay.rules /etc/udev/rules.d/
+#   udevadm control --reload && udevadm trigger --subsystem-match=video4linux
+KERNEL=="video45", SUBSYSTEM=="video4linux", MODE="0660", GROUP="irauth"
