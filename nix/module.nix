@@ -26,9 +26,11 @@ in
       default = true;
       description = ''
         Shadow the in-tree ipu-bridge with a build that lists HM1092 in its
-        sensor table. Without it the sensor is never given a CSI-2 endpoint
-        and the driver never probes, so turning this off only makes sense
-        once the entry has landed in your kernel.
+        sensor table (patches/0001) and, on kernel 7.3 and newer, reports the
+        ThinkPad X9-14's IR camera as rotated 180 degrees (patches/0002).
+        Without the entry the sensor is never given a CSI-2 endpoint and the
+        driver never probes, so turning this off only makes sense once the
+        entry has landed in your kernel.
       '';
     };
 
@@ -75,11 +77,14 @@ in
         type = types.bool;
         default = false;
         description = ''
-          Publish the frame rotated 180 degrees, for modules mounted inverted
-          (the ThinkPad X9-14's is; ipu-bridge reports it through the DMI quirk
-          in patches/, but V4L2 has no auto-rotation). Worth getting right:
-          dlib's face detector is not rotation invariant, so an upside-down
-          frame simply finds no face.
+          Always publish the frame rotated 180 degrees. Left off, the relay
+          follows the rotation control of the sensor driver and rotates when
+          it reads 180. That control says 180 for the ThinkPad X9-14 on kernel
+          7.3 and newer with patchIpuBridge on (patches/0002); on older kernels
+          ipu-bridge has no quirk for it, the control reads 0, and this option
+          is what rotates the frame. Worth getting right: dlib's face detector
+          is not rotation invariant, so an upside-down frame simply finds no
+          face.
         '';
       };
 
@@ -253,6 +258,31 @@ in
           Restart = "always";
           RestartSec = 3;
 
+          # Sandboxing that does not touch device access. There is no
+          # PrivateDevices, DeviceAllow or ProtectClock here on purpose, for
+          # the reason given above ExecStart. ProtectSystem is "full" rather
+          # than "strict" because the start script creates /run/hm1092. The
+          # unit still runs as root: the capture node, /dev/media* and the
+          # i2c bus are all root or group-video devices. Not yet tried on the
+          # hardware: if the relay does not come up after a rebuild, drop
+          # these first.
+          NoNewPrivileges = true;
+          ProtectSystem = "full";
+          ProtectHome = true;
+          PrivateTmp = true;
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectKernelLogs = true;
+          ProtectControlGroups = true;
+          ProtectHostname = true;
+          RestrictSUIDSGID = true;
+          RestrictRealtime = true;
+          RestrictNamespaces = true;
+          LockPersonality = true;
+          SystemCallArchitectures = "native";
+          # The relay speaks only to the control socket and to sd_notify.
+          RestrictAddressFamilies = [ "AF_UNIX" ];
+
           # The relay's select loop wakes at least every 200 ms, so a clean
           # stop takes well under a second. Two seconds is generous; going
           # higher only delays the SIGKILL that leaves the emitter lit.
@@ -330,8 +360,10 @@ in
               ${lib.optionalString cfg.relay.control "--control /run/hm1092/control"} \
               --linger-ms ${toString cfg.relay.lingerMs} \
               --prewarm-max-ms ${toString cfg.relay.prewarmMaxMs} \
-              ${lib.optionalString (cfg.relay.analogueGain != null)
-                ''--subdev "$HM1092_SUBDEV" --analogue-gain ${toString cfg.relay.analogueGain}''}
+              ''${HM1092_SUBDEV:+--subdev "$HM1092_SUBDEV"} \
+              ${lib.optionalString (
+                cfg.relay.analogueGain != null
+              ) "--analogue-gain ${toString cfg.relay.analogueGain}"}
           '';
         };
     };
