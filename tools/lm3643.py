@@ -2,7 +2,10 @@
 """lm3643 — the TI LM3643 IR illuminator, as wired on the ThinkPad X9-14 Gen 1.
 
 There is no kernel driver for this part, so whoever captures frames also drives
-the LED over raw i2c. That makes emitter safety a property of this file.
+the LED over raw i2c. That makes emitter safety a property of this file. Boards
+whose kernel already exposes the emitter as a LED class device use
+`LedClassIlluminator`, which keeps every cap below and only swaps the i2c
+writes for writes to the LED's `brightness`.
 
 Register map
 ------------
@@ -258,6 +261,73 @@ class Illuminator:
                     os.close(self._fd)
                 finally:
                     self._fd = None
+
+
+class LedClassIlluminator(Illuminator):
+    """The same caps, for an emitter the kernel already drives as a LED.
+
+    On some boards the firmware describes the flood LED as a GPIO of the
+    sensor's INT3472 power controller, not as an LM3643, and int3472-discrete
+    registers it as the LED class device `<sensor>::ir_flood_led` (Dell XPS 14
+    DA14260, reported on a Latitude 7340 too). Nothing answers at 0x63 there.
+
+    Only the transport changes. The `brightness` attribute stands in for the
+    Enable register: torch is 1, standby is 0, and every other register write
+    is dropped. The burst cap, the duty limit, `set()`, `gate()`, `tick()` and
+    `close()` are Illuminator's, unchanged, so the caps above cover this LED
+    too. "On" is level 1 whatever `max_brightness` says: on a GPIO LED that is
+    the only level, and on a dimmable one it is the lowest, so nothing here can
+    run a LED brighter than its minimum.
+    """
+
+    def __init__(self, brightness_path, **kw):
+        kw.pop("brightness", None)  # an LM3643 torch level means nothing here
+        super().__init__(bus=None, **kw)
+        self.path = brightness_path
+        self.brightness = 1  # what "on" writes, and what the log reports
+
+    def _open(self):
+        if self._fd is None:
+            self._fd = os.open(self.path, os.O_RDWR | os.O_CLOEXEC)
+        return self._fd
+
+    def _write(self, reg, value):
+        if reg != REG_ENABLE:
+            return
+        os.pwrite(self._open(), b"1" if value == ENABLE_TORCH_BOTH else b"0", 0)
+
+    def _read(self, reg):
+        raise OSError(f"{self.path} has no register {reg:#04x}")
+
+    def probe(self):
+        """`max_brightness` of the LED. Raises if the LED is not there."""
+        with open(os.path.join(os.path.dirname(self.path), "max_brightness")) as f:
+            return int(f.read())
+
+    def read_enable(self):
+        """What the LED core believes, mapped onto the Enable register values."""
+        level = int(os.pread(self._open(), 16, 0) or b"0")
+        return ENABLE_TORCH_BOTH if level else ENABLE_STANDBY
+
+
+def flood_led(subdev, sysfs="/sys"):
+    """The `brightness` attribute of the sensor's IR flood LED, or None.
+
+    int3472-discrete names the LED after the sensor's ACPI device, with the
+    colon turned into an underscore: HIMX1092:00 -> HIMX1092_00::ir_flood_led.
+    Looked up from the sensor's own subdev rather than by globbing
+    /sys/class/leds, so it is this sensor's LED or none.
+    """
+    if not subdev:
+        return None
+    fw = os.path.join(sysfs, "class", "video4linux", os.path.basename(subdev),
+                      "device", "firmware_node")
+    if not os.path.exists(fw):
+        return None
+    name = os.path.basename(os.path.realpath(fw)).replace(":", "_")
+    path = os.path.join(sysfs, "class", "leds", name + "::ir_flood_led",
+                        "brightness")
+    return path if os.path.exists(path) else None
 
 
 def force_standby(bus, addr=ADDR):
