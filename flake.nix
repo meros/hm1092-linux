@@ -114,6 +114,9 @@
           # build. No hardware needed: the i2c writes and the clock are both
           # substituted.
           emitter-safety = pyTest "emitter-safety" "test_lm3643.py";
+          # The same caps through the LED class backend, and the lookup that
+          # picks the sensor's own flood LED.
+          led-class = pyTest "led-class" "test_ledclass.py";
 
           # The 10->8 bit mapping. Not a hazard like the emitter caps, but a
           # silent one: a scale chosen badly leaves the emitter lit, the

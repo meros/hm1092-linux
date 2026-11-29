@@ -103,7 +103,7 @@ Options worth knowing:
 | flag | |
 |---|---|
 | `--no-torch` | leave the illuminator off (expect a near-black frame) |
-| `--torch-brightness N` | LM3643 torch level, 0-127, default 40 |
+| `--torch-brightness N` | LM3643 torch level, 0-127, default 40; a LED class illuminator always runs at level 1 |
 | `--no-rotate` / `--rotate180` | never / always flip the frame; default follows the driver's rotation control and flips if it is not there |
 | `--raw` | no autoscaling, straight 10-to-8 bit truncation |
 | `--keep-raw PATH` | also keep the undecoded capture |
@@ -279,7 +279,8 @@ only**. This is a near-infrared LED: invisible, with no blink reflex.
 - The limits are in `tools/lm3643.py`: a cap on a single burst (8 s by default), a
   rolling duty limit (half of any 60 s), an absolute watchdog checked every tick,
   and a forced standby before the relay starts and after it stops. The tests in
-  `tests/test_lm3643.py` pin the caps. A `SIGKILL`, a hung kernel or a power cut
+  `tests/test_lm3643.py` pin the caps; the LED class backend inherits them, and
+  `tests/test_ledclass.py` pins that. A `SIGKILL`, a hung kernel or a power cut
   while the LED is lit defeats all of them. No sleep hook ships with this
   repository.
 - The brightness, **level 40**, is the value Intel's Windows driver writes
@@ -372,6 +373,14 @@ expect: **`0x00` is a read-only ID and `0x01` is Enable**, with mode in bits
 
 Doing this properly means a v4l2-flash driver strobed from the sensor, which is
 how Windows drives it. Patches welcome.
+
+Some boards describe the emitter as a GPIO of the sensor's INT3472 instead, and
+the kernel registers it as a LED class device named after the sensor, for
+example `/sys/class/leds/HIMX1092_00::ir_flood_led` (Dell XPS 14 DA14260, Dell
+Latitude 7340), with no LM3643 on the bus. `hm1092-capture` uses that LED when
+it finds it, under the same burst cap and duty limit, and `--list` shows which
+one it picked. It is on/off only: "on" is level 1. `hm1092-relay` does not use
+it yet.
 
 In the meantime the relay exposes a root-only control socket
 (`/run/hm1092/control`, `relay.control`): a consumer can send the face box to
