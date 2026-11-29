@@ -12,6 +12,12 @@ version is `PACKAGE_VERSION` in `dkms.conf`.
   one, instead of an LM3643 over i2c, with the same caps
   (`lm3643.LedClassIlluminator`). `--list` reports the illuminator.
 
+### Changed
+
+- `hm1092-capture` runs without root when the user can already read and write
+  the media device, the capture node and the sensor subdev (a seat ACL or the
+  video group); the illuminator then stays off unless it is writable too.
+
 ## [0.1.0] - 2026-11-06
 
 First tagged version. The driver, the tools and the Nix module existed before

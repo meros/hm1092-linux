@@ -11,10 +11,13 @@ must be on PATH.
   hm1092-capture -o dark.png --no-torch # ambient NIR only
   hm1092-capture --list                 # show what was detected
 
-Root is required: the capture node and the illuminator's i2c bus are both
-privileged. Where the kernel already exposes the illuminator as a LED class
-device (int3472's <sensor>::ir_flood_led, as on Dell boards) that LED is used
-instead of an LM3643 over i2c.
+Root is normally required: the capture node and the illuminator's i2c bus are
+both privileged. A user the system already gave the media, capture and sensor
+nodes to (a seat ACL, the video group) can capture without root, with the
+illuminator left off unless they can also write it. Where the kernel already
+exposes the illuminator as a LED class device (int3472's
+<sensor>::ir_flood_led, as on Dell boards) that LED is used instead of an
+LM3643 over i2c.
 """
 
 import argparse
@@ -283,8 +286,11 @@ def main():
 
     if not node:
         sys.exit("could not find a capture node downstream of %s" % csi)
-    if os.geteuid() != 0:
-        sys.exit("root required to configure the pipeline and capture")
+    nodes = [d for d in (mdev, node, subdev) if d]
+    if os.geteuid() != 0 and not all(os.access(d, os.R_OK | os.W_OK)
+                                     for d in nodes):
+        sys.exit("root required to configure the pipeline and capture "
+                 "(or read-write access to %s)" % ", ".join(nodes))
 
     configure(mdev, g, sensor_ent, csi, cap, args.width, args.height,
               "SGRBG10_1X10")
