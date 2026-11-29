@@ -12,7 +12,9 @@ must be on PATH.
   hm1092-capture --list                 # show what was detected
 
 Root is required: the capture node and the illuminator's i2c bus are both
-privileged.
+privileged. Where the kernel already exposes the illuminator as a LED class
+device (int3472's <sensor>::ir_flood_led, as on Dell boards) that LED is used
+instead of an LM3643 over i2c.
 """
 
 import argparse
@@ -31,7 +33,8 @@ SENSOR = "hm1092"
 # in lm3643.py so this tool and the relay cannot drift apart. They had drifted
 # already: this file used to carry its own copy of the map.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lm3643 import TORCH_DEFAULT, TORCH_MAX, Illuminator  # noqa: E402
+from lm3643 import (TORCH_DEFAULT, TORCH_MAX, Illuminator,  # noqa: E402
+                    LedClassIlluminator, flood_led)
 
 DEFAULT_TORCH = TORCH_DEFAULT
 
@@ -94,18 +97,23 @@ def configure(mdev, g, sensor_ent, csi, cap, width, height, code):
 _lamp = None
 
 
-def torch(bus, on, brightness=DEFAULT_TORCH):
-    """Drive the LM3643 IR emitter. Returns False if the bus is unusable.
+def torch(bus, on, brightness=DEFAULT_TORCH, led=None):
+    """Drive the IR emitter. Returns False if it is unusable.
 
-    Goes through lm3643.Illuminator rather than shelling out to i2cset, so a
-    one-shot capture gets the same burst cap and duty limit the relay does. A
-    debug tool that can leave the emitter lit is exactly as much of an eye
-    hazard as a daemon that can.
+    The LED class device `led` when the kernel registered one, else the
+    LM3643 on `bus`. Goes through lm3643.Illuminator rather than shelling out
+    to i2cset or echo, so a one-shot capture gets the same burst cap and duty
+    limit the relay does. A debug tool that can leave the emitter lit is
+    exactly as much of an eye hazard as a daemon that can.
     """
     global _lamp
     try:
         if _lamp is None:
-            _lamp = Illuminator(bus, brightness=brightness, log=lambda m: None)
+            if led:
+                _lamp = LedClassIlluminator(led, log=lambda m: None)
+            else:
+                _lamp = Illuminator(bus, brightness=brightness,
+                                    log=lambda m: None)
         if on:
             return _lamp.assert_on()
         _lamp.set(False)
@@ -222,7 +230,8 @@ def main():
     ap.add_argument("--torch-brightness", type=int, default=DEFAULT_TORCH,
                     choices=range(0, TORCH_MAX + 1), metavar="0-%d" % TORCH_MAX,
                     help="LM3643 torch level (default: %d, the OEM value; see "
-                         "lm3643.py before raising it)" % DEFAULT_TORCH)
+                         "lm3643.py before raising it); a LED class "
+                         "illuminator is always run at level 1" % DEFAULT_TORCH)
     ap.add_argument("--no-torch", action="store_true",
                     help="leave the IR illuminator off")
     ap.add_argument("--no-rotate", action="store_true",
@@ -260,6 +269,7 @@ def main():
     cap, node = g.capture_entity_and_node(csi)
     subdev = g.sensor_subdev()
     bus = sensor_i2c_bus(sensor_ent)
+    led = flood_led(subdev)
 
     if args.list:
         print(f"media device : {mdev}")
@@ -267,6 +277,8 @@ def main():
         print(f"receiver     : {csi}")
         print(f"capture      : {cap}  ({node})")
         print(f"i2c bus      : {bus}")
+        print("illuminator  : %s" % (os.path.dirname(led) if led else
+                                     "LM3643 on i2c bus %s (assumed)" % bus))
         return
 
     if not node:
@@ -305,7 +317,12 @@ def main():
 
     lit = False
     if not args.no_torch:
-        if bus is None:
+        if led:
+            lit = torch(bus, True, led=led)
+            if not lit:
+                print("warning: could not light %s; illuminator left off"
+                      % os.path.dirname(led), file=sys.stderr)
+        elif bus is None:
             print("warning: could not derive the i2c bus; illuminator left off",
                   file=sys.stderr)
         elif not os.path.exists("/dev/i2c-%d" % bus):
